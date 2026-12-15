@@ -2430,6 +2430,9 @@ class PPTAssistantApp:
 		self._theme_watcher.start()
 
 		self._slideshow_running = False
+		self._slideshow_session_id = 0
+		self._exit_request_pending = False
+		self._exit_request_session = -1
 		self._last_slideshow_rect = None
 		self._last_slideshow_screen = None
 		self._ui_env_ready = False
@@ -2819,6 +2822,14 @@ class PPTAssistantApp:
 		self._connect_signals()
 		print("[Main] App signals connected.", flush=True)
 		_init_trace("_init_steps: signals connected")
+		# A presentation app may already be running: warm the overlay page
+		# up so that the first slideshow opens the toolbar instantly.
+		try:
+			kind = getattr(self.monitor, "_active_kind", None)
+			if kind:
+				self._on_presentation_app_changed(kind)
+		except Exception:
+			pass
 
 		yield 95, "finalizing"
 		_init_trace("_init_steps: step 95 - starting services")
@@ -3202,12 +3213,18 @@ class PPTAssistantApp:
 		self._focus_watcher.focus_on_slideshow_changed.connect(
 			self._on_focus_on_slideshow_changed
 		)
+		self.monitor.active_kind_changed.connect(
+			self._on_presentation_app_changed
+		)
+		self.monitor.presentation_app_running.connect(
+			self._on_presentation_app_running
+		)
 
 		self.overlay.request_next.connect(self.monitor.go_next, Qt.QueuedConnection)
 		self.overlay.request_prev.connect(self.monitor.go_previous, Qt.QueuedConnection)
 		self.overlay.request_goto.connect(self.monitor.go_to_slide, Qt.QueuedConnection)
 		self.overlay.request_clear.connect(self.monitor.clear_screen, Qt.QueuedConnection)
-		self.overlay.request_end.connect(self.monitor.end_show, Qt.QueuedConnection)
+		self.overlay.request_end.connect(self._on_request_end)
 
 		self.overlay.request_ptr_arrow.connect(lambda: self.monitor.set_pointer_type(1), Qt.QueuedConnection)
 		self.overlay.request_ptr_pen.connect(lambda: self.monitor.set_pointer_type(2), Qt.QueuedConnection)
@@ -3368,6 +3385,7 @@ class PPTAssistantApp:
 		except Exception:
 			pass
 		self._slideshow_running = True
+		self._slideshow_session_id = getattr(self, "_slideshow_session_id", 0) + 1
 		print("[APP] Slideshow started")
 		try:
 			self.overlay.on_slideshow_start_cleanup()
@@ -3429,20 +3447,107 @@ class PPTAssistantApp:
 			self._focus_watcher.set_slideshow_running(False)
 		except Exception:
 			pass
-		# Check if ink prompt is pending - if so, keep overlay visible and let the
-		# ink prompt flow complete naturally (user will click keep/discard)
 		try:
-			if hasattr(self.monitor, '_pending_ink_prompt') and self.monitor._pending_ink_prompt:
-				print("[Main] Ink prompt pending, keeping overlay visible", flush=True)
-				# Don't reset _pending_ink_prompt, don't dismiss the dialog.
-				# The ink_prompt_result callback will handle cleanup and end_show_with_ink_choice.
-				# Keep overlay active so the user can interact with the dialog.
-				self.overlay.set_active_on_slideshow(True, animate=False)
-			else:
-				self.overlay.on_slideshow_end_cleanup()
-				self.overlay.set_active_on_slideshow(False, animate=False)
+			self.overlay.on_slideshow_end_cleanup()
+			self.overlay.set_active_on_slideshow(False, animate=False)
 		except Exception:
 			pass
+
+	@Slot()
+	def _on_request_end(self):
+		"""Leave the slideshow.
+
+		The escape key is posted to the slideshow window right here on the
+		GUI thread, so leaving never has to wait for the monitor thread to
+		become idle.  PowerPoint keeps ownership of its own "keep ink
+		annotations" dialog, so nothing has to wait for it either.
+		"""
+		if getattr(self, "_exit_request_pending", False):
+			print("[Main] exit already requested, ignoring", flush=True)
+			return
+		started = time.monotonic()
+		self._exit_request_pending = True
+		self._exit_request_session = getattr(self, "_slideshow_session_id", 0)
+		try:
+			self.overlay.stop_background_thumbnails()
+		except Exception:
+			pass
+		try:
+			self.overlay.set_active_on_slideshow(False, animate=False)
+		except Exception:
+			pass
+		esc_sent = False
+		try:
+			esc_sent = bool(self.monitor.send_exit_key_now())
+		except Exception as e:
+			print(f"[Main] send_exit_key_now failed: {e}", flush=True)
+		print(
+			"[Timing] exit_click -> esc_posted %dms (sent=%s)"
+			% (int((time.monotonic() - started) * 1000), esc_sent),
+			flush=True,
+		)
+		QTimer.singleShot(1000, self._verify_exit_requested)
+
+	@Slot()
+	def _verify_exit_requested(self):
+		"""Check whether the escape key really ended the slideshow."""
+		pending = getattr(self, "_exit_request_pending", False)
+		self._exit_request_pending = False
+		if not pending:
+			return
+		session = getattr(self, "_slideshow_session_id", 0)
+		requested_session = getattr(self, "_exit_request_session", -1)
+		try:
+			if self.monitor.presentation_dialog_visible():
+				# PowerPoint is asking about the ink annotations: the exit is
+				# under way, the user answers the dialog there.
+				print(
+					"[Timing] exit_waiting_native_dialog (toolbar stays hidden)",
+					flush=True,
+				)
+				return
+		except Exception:
+			pass
+		try:
+			if not self.monitor.slideshow_window_visible():
+				# The slideshow window is gone, so the escape key worked.  The
+				# monitor thread may still be busy with a COM call, so its own
+				# flag cannot be used here.
+				print("[Timing] exit_done (slideshow window gone)", flush=True)
+				return
+		except Exception:
+			pass
+		if not getattr(self, "_slideshow_running", False):
+			print("[Timing] exit_done (slideshow ended)", flush=True)
+			return
+		if session != requested_session:
+			# A new slideshow started in the meantime - leave it alone.
+			print("[Timing] exit_done (new slideshow session)", flush=True)
+			return
+		print("[Timing] esc_fallback (slideshow still running)", flush=True)
+		try:
+			self.overlay.set_active_on_slideshow(True, animate=False)
+		except Exception:
+			pass
+		try:
+			self.monitor.end_show()
+		except Exception:
+			pass
+
+	@Slot(str)
+	def _on_presentation_app_changed(self, kind):
+		"""Load the overlay page as soon as a presentation app shows up."""
+		if not kind:
+			return
+		self._on_presentation_app_running()
+
+	@Slot()
+	def _on_presentation_app_running(self):
+		"""Warm the overlay up when a presentation app was opened."""
+		try:
+			self.overlay.prewarm()
+		except Exception as e:
+			print(f"[Main] overlay prewarm failed: {e}", flush=True)
 
 	def _should_keep_overlay_visible(self) -> bool:
 		if cfg.compatibilityMode.value:
@@ -3490,8 +3595,6 @@ class PPTAssistantApp:
 			if cfg.compatibilityMode.value:
 				return
 			if not self._slideshow_running or not cfg.autoShowOverlay.value:
-				if hasattr(self.monitor, '_pending_ink_prompt') and self.monitor._pending_ink_prompt:
-					return
 				self.overlay.set_active_on_slideshow(False, animate=True)
 				return
 			active_kind = getattr(self.monitor, "_active_kind", None)
@@ -3760,7 +3863,7 @@ class PPTAssistantApp:
 			new_overlay.request_prev.connect(self.monitor.go_previous, Qt.QueuedConnection)
 			new_overlay.request_goto.connect(self.monitor.go_to_slide, Qt.QueuedConnection)
 			new_overlay.request_clear.connect(self.monitor.clear_screen, Qt.QueuedConnection)
-			new_overlay.request_end.connect(self.monitor.end_show, Qt.QueuedConnection)
+			new_overlay.request_end.connect(self._on_request_end)
 			new_overlay.request_ptr_arrow.connect(
 				lambda: self.monitor.set_pointer_type(1), Qt.QueuedConnection
 			)
@@ -3818,6 +3921,10 @@ class PPTAssistantApp:
 			# Swap overlay
 			old_overlay = self.overlay
 			self.overlay = new_overlay
+			try:
+				new_overlay.prewarm()
+			except Exception as e:
+				print(f"[Main] overlay prewarm after reload failed: {e}", flush=True)
 
 			# Cleanup old overlay
 			old_overlay.cleanup()  # Stop threads safely
@@ -4151,6 +4258,17 @@ if __name__ == "__main__":
 		)
 		os.makedirs(crash_log_dir, exist_ok=True)
 		fh_path = os.path.join(crash_log_dir, "faulthandler.log")
+		# The log is appended on every fatal exception.  One access violation
+		# per shutdown piled it up to 174 MB, so rotate it before enabling
+		# faulthandler again.
+		try:
+			if os.path.exists(fh_path) and os.path.getsize(fh_path) > 16 * 1024 * 1024:
+				try:
+					os.replace(fh_path, fh_path + ".old")
+				except OSError:
+					os.remove(fh_path)
+		except Exception:
+			pass
 		faulthandler.enable(file=open(fh_path, "a", encoding="utf-8"), all_threads=True)
 		print(f"[Main] faulthandler enabled -> {fh_path}", flush=True)
 	except Exception as e:

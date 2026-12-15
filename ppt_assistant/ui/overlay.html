@@ -39,6 +39,24 @@
             pointer-events: none;
         }
 
+        /* "Disable animations" doubles as the low-effects switch. On a
+           transparent always-on-top window the backdrop blur is recomposited
+           on every frame and is the main source of the toolbar flicker. */
+        :root[data-disable-animations="true"] *,
+        :root[data-disable-animations="true"] *::before,
+        :root[data-disable-animations="true"] *::after {
+            transition: none !important;
+            animation: none !important;
+            scroll-behavior: auto !important;
+        }
+
+        :root[data-disable-animations="true"] #toolbar,
+        :root[data-disable-animations="true"] .flipper,
+        :root[data-disable-animations="true"] .overlay-tooltip {
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
+        }
+
         .interactive {
             pointer-events: auto;
         }
@@ -805,14 +823,34 @@
         }
         
         .tool-btn:hover {
-            background: rgba(255, 255, 255, 0.14);
+            background: var(--overlay-button-hover, rgba(128, 128, 128, 0.16));
             box-shadow: none;
             transform: translateY(-0.5px);
         }
-        
-        .tool-btn.active {
-            background: rgba(255, 255, 255, 0.2);
-            box-shadow: none;
+
+        /* Selected tool: accent-filled pill with an inverted glyph.
+           The previous rule used a hard-coded white overlay, which is
+           invisible on the light theme (the toolbar surface is #FFFFFF
+           there) and barely distinguishable from :hover on the dark one. */
+        .tool-btn:not(.tool-btn-danger).active,
+        .tool-btn:not(.tool-btn-danger).active:hover {
+            background: var(--accent-color, var(--accent-blue, #3275F5));
+            box-shadow: 0 0 0 2px rgba(50, 117, 245, 0.32);
+            box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color, #3275F5) 32%, transparent);
+        }
+
+        .tool-btn:not(.tool-btn-danger).active .mi,
+        .tool-btn:not(.tool-btn-danger).active .tool-btn-label {
+            color: var(--text-inverse, #FFFFFF);
+        }
+
+        .tool-btn:not(.tool-btn-danger).active .icon-mask {
+            background-color: var(--text-inverse, #FFFFFF);
+        }
+
+        :root[data-accent-light="true"] .tool-btn:not(.tool-btn-danger).active .mi,
+        :root[data-accent-light="true"] .tool-btn:not(.tool-btn-danger).active .tool-btn-label {
+            color: #1A1C1E;
         }
 
         .tool-btn:active {
@@ -2594,9 +2632,13 @@
 
             // Detect backdrop-filter support; if supported, cap base opacity so the
             // blurred background is actually visible through the glass surface.
-            const supportsBackdropFilter =
+            // The glass surfaces are only blurred while the effects are
+            // enabled. Without the blur the configured opacity has to be used
+            // as is, otherwise the toolbar would look washed out.
+            const effectsEnabled = !animationsDisabled();
+            const supportsBackdropFilter = effectsEnabled && (
                 CSS.supports('backdrop-filter: blur(1px)') ||
-                CSS.supports('-webkit-backdrop-filter: blur(1px)');
+                CSS.supports('-webkit-backdrop-filter: blur(1px)'));
             const glassToolbarOpacity = supportsBackdropFilter ? Math.min(toolbarOpacity, 0.65) : toolbarOpacity;
             const glassSidePageOpacity = supportsBackdropFilter ? Math.min(sidePageOpacity, 0.65) : sidePageOpacity;
 
@@ -2642,8 +2684,170 @@
             });
         }
 
+        let _lastToolbarStructureKey = '';
+
+        function rebuildToolbar(config) {
+            const toolbar = document.getElementById('toolbar');
+            if (!toolbar) return;
+            toolbar.innerHTML = '';
+
+            // Compatibility Mode Label
+            if (config.compatibilityMode) {
+                let compatLabel = document.createElement('div');
+                compatLabel.className = 'compat-label';
+                compatLabel.innerText = "兼";
+                toolbar.appendChild(compatLabel);
+            }
+
+            const order = Array.isArray(config.toolbarOrder)
+                ? [...config.toolbarOrder]
+                : ["select", "pen", "eraser", "clear", "spotlight", "board_in_board", "timer", "apps"];
+            if (config.secRandomEnabled && !order.includes('sec_random_roll_call')) {
+                const appsIndex = order.indexOf('apps');
+                if (appsIndex >= 0) order.splice(appsIndex, 0, 'sec_random_roll_call');
+                else order.push('sec_random_roll_call');
+            }
+
+            order.forEach(item => {
+                if (item === 'clear') return;
+
+                if (config.compatibilityMode && (item === 'pen' || item === 'eraser')) return;
+
+                if (item === 'spotlight' && !config.showSpotlight) return;
+                if (item === 'board_in_board' && !config.showBoardInBoard) return;
+                if (item === 'timer' && !config.showTimer) return;
+
+                let btn = document.createElement('div');
+                btn.className = 'tool-btn';
+                btn.id = 'btn-' + item;
+
+                if (config.disabledTools && config.disabledTools.includes(item)) {
+                    btn.classList.add('disabled');
+                }
+
+                let iconName = '';
+                let clickHandler = '';
+
+
+                switch(item) {
+                    case 'select':
+                        iconName = 'arrow_selector_tool';
+                        clickHandler = "selectTool('select')";
+                        if (currentTool === 'select') btn.classList.add('active');
+                        break;
+                    case 'pen':
+                        iconName = 'edit';
+                        clickHandler = "selectTool('pen')";
+                        if (currentTool === 'pen' || currentTool === 'highlight') btn.classList.add('active');
+                        break;
+                    case 'eraser':
+                        iconName = 'ink_eraser';
+                        clickHandler = "selectTool('eraser')";
+                        if (currentTool === 'eraser') btn.classList.add('active');
+                        break;
+                    case 'spotlight':
+                        iconName = 'flashlight_on';
+                        clickHandler = "bridge.toggleSpotlight()";
+                        break;
+                    case 'board_in_board':
+                        iconName = 'dashboard';
+                        clickHandler = "bridge.toggleBoard()";
+                        break;
+                    case 'timer':
+                        iconName = 'timer';
+                        clickHandler = "bridge.toggleTimer()";
+                        break;
+                    case 'sec_random_roll_call':
+                        iconName = 'groups';
+                        clickHandler = "bridge.secRandomQuickDraw()";
+                        break;
+                    case 'apps':
+                        if (config.apps && config.apps.length > 0) {
+                            config.apps.forEach(app => {
+                                let appBtn = document.createElement('div');
+                                appBtn.className = 'tool-btn';
+                                appBtn.onclick = function() { bridge.launchApp(app.path); };
+                                appBtn.dataset.tooltipText = app.name || '';
+
+                                let appIconDiv;
+                                if (app.icon) {
+                                    appIconDiv = document.createElement('img');
+                                    appIconDiv.src = app.icon;
+                                    appIconDiv.className = 'icon-img';
+                                } else {
+                                    appIconDiv = document.createElement('span');
+                                    appIconDiv.className = 'mi';
+                                    appIconDiv.textContent = 'apps';
+                                }
+                                appBtn.appendChild(appIconDiv);
+
+                                let appLabelSpan = document.createElement('span');
+                                appLabelSpan.className = 'tool-btn-label';
+                                appLabelSpan.textContent = app.name || '';
+                                appBtn.appendChild(appLabelSpan);
+
+                                toolbar.appendChild(appBtn);
+                            });
+                        }
+                        return;
+                    default:
+                        return;
+                }
+
+                btn.setAttribute('onclick', clickHandler);
+
+                let iconSpan = document.createElement('span');
+                iconSpan.className = 'mi';
+                iconSpan.textContent = iconName;
+                btn.appendChild(iconSpan);
+
+                let labelSpan = document.createElement('span');
+                labelSpan.className = 'tool-btn-label';
+                labelSpan.textContent = (config.texts && config.texts[item]) || '';
+                btn.appendChild(labelSpan);
+
+                toolbar.appendChild(btn);
+            });
+
+            let separator = document.createElement('div');
+            separator.className = 'separator';
+            separator.addEventListener('dblclick', (e) => {
+                e.stopPropagation();
+                toggleToolbar(true);
+            });
+            toolbar.appendChild(separator);
+
+            let endBtn = document.createElement('div');
+            endBtn.className = 'tool-btn tool-btn-danger';
+            endBtn.id = 'btn-end';
+
+            if (config.disabledTools && (config.disabledTools.includes('endShow') || config.disabledTools.includes('minimize'))) {
+                endBtn.classList.add('disabled');
+            }
+
+            endBtn.onclick = function() {
+                console.log('[Overlay] End button clicked, bridge.endShow() will be called');
+                console.log('[Overlay] bridge object:', bridge);
+                console.log('[Overlay] bridge.endShow type:', typeof bridge.endShow);
+                bridge.endShow();
+            };
+
+            let endIcon = document.createElement('span');
+            endIcon.className = 'mi';
+            endIcon.textContent = 'power_settings_new';
+            endBtn.appendChild(endIcon);
+
+            let endLabelSpan = document.createElement('span');
+            endLabelSpan.className = 'tool-btn-label';
+            endLabelSpan.textContent = (config.texts && config.texts['end']) || '';
+            endBtn.appendChild(endLabelSpan);
+
+            toolbar.appendChild(endBtn);
+        }
+
         function updateConfig(config) {
             currentConfig = config;
+            if (typeof applyAccentContrast === 'function') applyAccentContrast();
             if (config && config.language) {
                 document.documentElement.lang = config.language;
             }
@@ -2897,160 +3101,25 @@ if (config.selfHighlightWidth !== undefined) { inkHighlightWidth = config.selfHi
                 toolbar.classList.remove('show-text');
             }
 
-            toolbar.innerHTML = '';
-            
-            // Compatibility Mode Label
-            if (config.compatibilityMode) {
-                let compatLabel = document.createElement('div');
-                compatLabel.className = 'compat-label';
-                compatLabel.innerText = "兼";
-                toolbar.appendChild(compatLabel);
+            // Rebuilding the toolbar drops and recreates every button, which made
+            // the toolbar flicker every time any setting changed. Only rebuild
+            // it when its structure really changed.
+            const toolbarStructureKey = JSON.stringify([
+                config.toolbarOrder || null,
+                config.secRandomEnabled || false,
+                config.compatibilityMode || false,
+                config.disabledTools || null,
+                config.showSpotlight !== false,
+                config.showBoardInBoard !== false,
+                config.showTimer !== false,
+                config.showToolbarText === true,
+                config.texts || null,
+                (config.apps || []).map(a => (a.path || '') + '|' + (a.name || ''))
+            ]);
+            if (toolbarStructureKey !== _lastToolbarStructureKey) {
+                _lastToolbarStructureKey = toolbarStructureKey;
+                rebuildToolbar(config);
             }
-
-            const order = Array.isArray(config.toolbarOrder)
-                ? [...config.toolbarOrder]
-                : ["select", "pen", "eraser", "clear", "spotlight", "board_in_board", "timer", "apps"];
-            if (config.secRandomEnabled && !order.includes('sec_random_roll_call')) {
-                const appsIndex = order.indexOf('apps');
-                if (appsIndex >= 0) order.splice(appsIndex, 0, 'sec_random_roll_call');
-                else order.push('sec_random_roll_call');
-            }
-            
-            order.forEach(item => {
-                if (item === 'clear') return;
-                
-                if (config.compatibilityMode && (item === 'pen' || item === 'eraser')) return;
-
-                if (item === 'spotlight' && !config.showSpotlight) return;
-                if (item === 'board_in_board' && !config.showBoardInBoard) return;
-                if (item === 'timer' && !config.showTimer) return;
-                
-                let btn = document.createElement('div');
-                btn.className = 'tool-btn';
-                btn.id = 'btn-' + item;
-                
-                if (config.disabledTools && config.disabledTools.includes(item)) {
-                    btn.classList.add('disabled');
-                }
-                
-                let iconName = '';
-                let clickHandler = '';
-
-                
-                switch(item) {
-                    case 'select':
-                        iconName = 'arrow_selector_tool';
-                        clickHandler = "selectTool('select')";
-                        if (currentTool === 'select') btn.classList.add('active');
-                        break;
-                    case 'pen':
-                        iconName = 'edit';
-                        clickHandler = "selectTool('pen')";
-                        if (currentTool === 'pen') btn.classList.add('active');
-                        break;
-                    case 'eraser':
-                        iconName = 'ink_eraser';
-                        clickHandler = "selectTool('eraser')";
-                        if (currentTool === 'eraser') btn.classList.add('active');
-                        break;
-                    case 'spotlight':
-                        iconName = 'flashlight_on';
-                        clickHandler = "bridge.toggleSpotlight()";
-                        break;
-                    case 'board_in_board':
-                        iconName = 'dashboard';
-                        clickHandler = "bridge.toggleBoard()";
-                        break;
-                    case 'timer':
-                        iconName = 'timer';
-                        clickHandler = "bridge.toggleTimer()";
-                        break;
-                    case 'sec_random_roll_call':
-                        iconName = 'groups';
-                        clickHandler = "bridge.secRandomQuickDraw()";
-                        break;
-                    case 'apps':
-                        if (config.apps && config.apps.length > 0) {
-                            config.apps.forEach(app => {
-                                let appBtn = document.createElement('div');
-                                appBtn.className = 'tool-btn';
-                                appBtn.onclick = function() { bridge.launchApp(app.path); };
-                                appBtn.dataset.tooltipText = app.name || '';
-                                
-                                let appIconDiv;
-                                if (app.icon) {
-                                    appIconDiv = document.createElement('img');
-                                    appIconDiv.src = app.icon;
-                                    appIconDiv.className = 'icon-img';
-                                } else {
-                                    appIconDiv = document.createElement('span');
-                                    appIconDiv.className = 'mi';
-                                    appIconDiv.textContent = 'apps';
-                                }
-                                appBtn.appendChild(appIconDiv);
-
-                                let appLabelSpan = document.createElement('span');
-                                appLabelSpan.className = 'tool-btn-label';
-                                appLabelSpan.textContent = app.name || '';
-                                appBtn.appendChild(appLabelSpan);
-
-                                toolbar.appendChild(appBtn);
-                            });
-                        }
-                        return; 
-                    default:
-                        return;
-                }
-                
-                btn.setAttribute('onclick', clickHandler);
-                
-                let iconSpan = document.createElement('span');
-                iconSpan.className = 'mi';
-                iconSpan.textContent = iconName;
-                btn.appendChild(iconSpan);
-
-                let labelSpan = document.createElement('span');
-                labelSpan.className = 'tool-btn-label';
-                labelSpan.textContent = (config.texts && config.texts[item]) || '';
-                btn.appendChild(labelSpan);
-
-                toolbar.appendChild(btn);
-            });
-
-            let separator = document.createElement('div');
-            separator.className = 'separator';
-            separator.addEventListener('dblclick', (e) => {
-                e.stopPropagation();
-                toggleToolbar(true);
-            });
-            toolbar.appendChild(separator);
-            
-            let endBtn = document.createElement('div');
-            endBtn.className = 'tool-btn tool-btn-danger';
-            endBtn.id = 'btn-end';
-            
-            if (config.disabledTools && (config.disabledTools.includes('endShow') || config.disabledTools.includes('minimize'))) {
-                endBtn.classList.add('disabled');
-            }
-            
-            endBtn.onclick = function() { 
-                console.log('[Overlay] End button clicked, bridge.endShow() will be called');
-                console.log('[Overlay] bridge object:', bridge);
-                console.log('[Overlay] bridge.endShow type:', typeof bridge.endShow);
-                bridge.endShow(); 
-            };
-            
-            let endIcon = document.createElement('span');
-            endIcon.className = 'mi';
-            endIcon.textContent = 'power_settings_new';
-            endBtn.appendChild(endIcon);
-
-            let endLabelSpan = document.createElement('span');
-            endLabelSpan.className = 'tool-btn-label';
-            endLabelSpan.textContent = (config.texts && config.texts['end']) || '';
-            endBtn.appendChild(endLabelSpan);
-
-            toolbar.appendChild(endBtn);
             updatePageInfo(currentPage, totalPage);
             scheduleMaskUpdate();
             // Re-evaluate clock timer interval now that config may have changed
@@ -3801,7 +3870,7 @@ if (config.selfHighlightWidth !== undefined) { inkHighlightWidth = config.selfHi
             
             const tool = selectedTab === 'highlight' ? 'highlight' : 'pen';
             if (currentTool !== tool) {
-                currentTool = tool;
+                setActiveToolUI(tool);
                 if (bridge) {
                     const selfDev = (currentConfig || {}).penMode === 'self-developed';
                     if (!selfDev) bridge.setTool(tool);
@@ -4024,16 +4093,50 @@ if (config.selfHighlightWidth !== undefined) { inkHighlightWidth = config.selfHi
                 document.documentElement.style.setProperty('--accent-color', accentColor);
             }
             
+            if (typeof applyAccentContrast === 'function') applyAccentContrast();
             // Re-apply opacity as base colors might have changed
             if (typeof applyOpacity === 'function') applyOpacity();
         }
 
 
 
+        function applyAccentContrast() {
+            // The selected tool button is filled with the accent color, so the
+            // glyph has to flip to a dark tone when a light accent is picked.
+            const rootStyle = getComputedStyle(document.documentElement);
+            let accent = rootStyle.getPropertyValue('--accent-color').trim();
+            if (!accent) {
+                accent = rootStyle.getPropertyValue('--accent-blue').trim();
+            }
+            let light = false;
+            if (accent) {
+                const probe = document.createElement('div');
+                probe.style.color = accent;
+                probe.style.visibility = 'hidden';
+                probe.style.position = 'absolute';
+                document.body.appendChild(probe);
+                const computed = getComputedStyle(probe).color;
+                probe.remove();
+                const match = computed.match(/(\d+)\D+(\d+)\D+(\d+)/);
+                if (match) {
+                    const toLinear = (value) => {
+                        const c = Number(value) / 255;
+                        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+                    };
+                    const luminance = 0.2126 * toLinear(match[1])
+                        + 0.7152 * toLinear(match[2])
+                        + 0.0722 * toLinear(match[3]);
+                    light = luminance > 0.45;
+                }
+            }
+            document.documentElement.setAttribute('data-accent-light', light ? 'true' : 'false');
+        }
+
         function updateAccentColor(hex) {
             if (hex) {
                 document.documentElement.style.setProperty('--accent-color', hex);
             }
+            applyAccentContrast();
         }
 
         let lastTimeString = '';
@@ -4367,6 +4470,7 @@ if (config.selfHighlightWidth !== undefined) { inkHighlightWidth = config.selfHi
         }
 
         setInterval(() => {
+            if (document.hidden) return;
             renderMusicStatus(false);
             if (isMediaPopupVisible) {
                 updateMediaPopupUI();
@@ -4532,6 +4636,7 @@ if (config.selfHighlightWidth !== undefined) { inkHighlightWidth = config.selfHi
         window.addEventListener('load', initSlider);
 
         let _maskResizeScheduled = false;
+        let _lastMaskKey = '';
         const observer = new ResizeObserver(entries => {
             if (!_maskResizeScheduled) {
                 _maskResizeScheduled = true;
@@ -4722,12 +4827,12 @@ if (config.selfHighlightWidth !== undefined) { inkHighlightWidth = config.selfHi
 
             // Pen active OR guide active → full-screen mask
             if (inkActive || guideActive) {
-                bridge.updateMask([{
+                pushWindowMask([{
                     x: 0,
                     y: 0,
                     width: window.innerWidth,
                     height: window.innerHeight
-                }], window.noop);
+                }]);
                 return;
             }
 
@@ -4826,6 +4931,19 @@ if (config.selfHighlightWidth !== undefined) { inkHighlightWidth = config.selfHi
                 }
             }
 
+            pushWindowMask(rects);
+        }
+
+        // Applying a window mask repaints the whole window, so identical
+        // masks are dropped instead of being pushed again.
+        function pushWindowMask(rects) {
+            if (!bridge) return;
+            const maskKey = rects.map(r => (
+                Math.round(r.x) + ',' + Math.round(r.y) + ',' +
+                Math.round(r.width) + ',' + Math.round(r.height)
+            )).join(';') + '@' + window.innerWidth + 'x' + window.innerHeight;
+            if (maskKey === _lastMaskKey) return;
+            _lastMaskKey = maskKey;
             bridge.updateMask(rects, window.noop);
         }
 

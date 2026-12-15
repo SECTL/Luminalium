@@ -4,8 +4,7 @@ import sys
 import gc
 import subprocess
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer, QCoreApplication
 
 from plugins.interface import AssistantPlugin
 from plugins.webview_window_utils import bring_window_to_front
@@ -60,6 +59,7 @@ class SettingsPlugin(AssistantPlugin):
         self._context = None
         self._hidden = False
         self._close_blocked = False
+        self._terminating = False
 
     def get_name(self):
         return ""
@@ -209,15 +209,18 @@ class SettingsPlugin(AssistantPlugin):
     def _hide_window(self):
         if self._window is None:
             return
+        if self._terminating or QCoreApplication.closingDown():
+            # Never hide (nor spin the event loop) while the app is shutting
+            # down: processEvents() inside aboutToQuit re-enters a half torn
+            # down Qt/Chromium event loop and crashes with an access violation.
+            return
         self._close_blocked = True
         try:
-            self._window.setWindowOpacity(1.0)
             self._window.hide()
         except Exception:
             pass
         self._hidden = True
         self._release_webengine_resources()
-        QApplication.processEvents()
 
     def _restore_window(self):
         if self._window is None or not self._hidden:
@@ -228,7 +231,6 @@ class SettingsPlugin(AssistantPlugin):
             pending = getattr(self._window, "_pending_url", None)
             # Ensure background color is applied before showing to avoid white flash
             try:
-                self._window.setWindowOpacity(0.0)
                 self._window._apply_page_background()
             except Exception:
                 pass
@@ -244,29 +246,21 @@ class SettingsPlugin(AssistantPlugin):
             self._window.raise_()
             self._window.activateWindow()
             bring_window_to_front(int(self._window.winId()))
-            # Restore opacity after a short delay to let Chromium render
-            from PySide6.QtCore import QTimer as _QTimer
-            _QTimer.singleShot(80, lambda: self._window.setWindowOpacity(1.0))
         except RuntimeError:
             self._window = None
             self._api = None
             self._hidden = False
 
     def _release_webengine_resources(self):
-        # Only trim process working set on hide; keep page content for fast restore.
+        # Collect Python garbage only. Trimming the process working set forced
+        # the whole web engine to be faulted back in on the next open, which
+        # showed up as a visible hitch right after the window came back.
         try:
             for gen in range(3):
                 gc.collect(gen)
             gc.collect()
         except Exception:
             pass
-        if sys.platform == "win32":
-            try:
-                import ctypes
-                handle = ctypes.windll.kernel32.GetCurrentProcess()
-                ctypes.windll.kernel32.SetProcessWorkingSetSize(handle, -1, -1)
-            except Exception:
-                pass
 
     def _launch_external_window(self):
         base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -329,6 +323,11 @@ class SettingsPlugin(AssistantPlugin):
         original_close_event = window.closeEvent
 
         def patched_close_event(event):
+            if self._terminating:
+                # terminate() is a real close, not a hide-on-close.
+                self._close_blocked = False
+                original_close_event(event)
+                return
             if self._should_hide_on_close():
                 self._intercept_close(event)
             else:
@@ -361,7 +360,9 @@ class SettingsPlugin(AssistantPlugin):
 
         self._ensure_window()
         try:
-            self._window.setWindowOpacity(0.0)
+            # Paint the page background before the window becomes visible.
+            # Fading the window in with setWindowOpacity() made the web engine
+            # surface flash on every open, so the window is shown opaque.
             self._window._apply_page_background()
         except Exception:
             pass
@@ -372,10 +373,9 @@ class SettingsPlugin(AssistantPlugin):
             bring_window_to_front(int(self._window.winId()))
         except Exception:
             pass
-        from PySide6.QtCore import QTimer as _QTimer
-        _QTimer.singleShot(80, lambda: self._window.setWindowOpacity(1.0))
 
     def terminate(self):
+        self._terminating = True
         self._close_blocked = False
         self._hidden = False
         if self.process is not None and self.process.poll() is None:

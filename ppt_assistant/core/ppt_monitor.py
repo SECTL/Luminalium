@@ -92,6 +92,159 @@ YOZO_PROCESS_NAMES = {"yozo_impress.exe", "yozopg.exe", "yozo_office.exe"}
 ALL_PRESENTATION_PROCESS_NAMES = (
     PPT_PROCESS_NAMES | WPS_PROCESS_NAMES | YOZO_PROCESS_NAMES
 )
+
+# PowerPoint raises its own "keep ink annotations" dialog whenever the
+# slideshow really contains ink.  We do not take that dialog over any more:
+# PowerPoint owns it and the user answers it there, which means the exit
+# never has to wait for us.  The only Win32 detail we still need is the
+# window class, so the worker can stay off COM while PowerPoint is busy
+# with a modal dialog.
+MODAL_DIALOG_CLASS = "#32770"
+MODAL_DIALOG_SCAN_INTERVAL = 0.15
+
+
+def _window_process_name(hwnd: int) -> str:
+    """Name of the process that owns *hwnd* (empty when unknown)."""
+    if not hwnd or not win32process or not win32api:
+        return ""
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(int(hwnd))
+        if not pid:
+            return ""
+        access = 0x1000
+        if hasattr(win32con, "PROCESS_QUERY_LIMITED_INFORMATION"):
+            access = int(getattr(win32con, "PROCESS_QUERY_LIMITED_INFORMATION"))
+        handle = win32api.OpenProcess(access, False, pid)
+        try:
+            exe = win32process.GetModuleFileNameEx(handle, 0) or ""
+        finally:
+            try:
+                win32api.CloseHandle(handle)
+            except Exception:
+                pass
+        return os.path.basename(str(exe or "")).strip().lower()
+    except Exception:
+        return ""
+
+
+def _title_is_slideshow(title: str) -> bool:
+    title_lower = str(title or "").strip().lower()
+    if not title_lower:
+        return False
+    return any(hint in title_lower for hint in STRICT_SLIDESHOW_WINDOW_TITLE_HINTS)
+
+
+def find_presentation_modal_dialog() -> int:
+    """Find a visible modal dialog of a presentation app (0 when none).
+
+    PowerPoint asks about the ink annotations with such a dialog.  It is
+    only looked at, never touched: PowerPoint owns it and the user
+    answers it there.
+    """
+    if not win32gui:
+        return 0
+
+    candidates = []
+
+    def _enum_cb(hwnd, _):
+        try:
+            hwnd = int(hwnd)
+            if not win32gui.IsWindowVisible(hwnd):
+                return
+            if (win32gui.GetClassName(hwnd) or "") != MODAL_DIALOG_CLASS:
+                return
+            candidates.append(hwnd)
+        except Exception:
+            return
+
+    try:
+        win32gui.EnumWindows(_enum_cb, None)
+    except Exception:
+        return 0
+
+    for hwnd in candidates:
+        try:
+            if _window_process_name(hwnd) in ALL_PRESENTATION_PROCESS_NAMES:
+                return int(hwnd)
+        except Exception:
+            continue
+    return 0
+
+
+def find_slideshow_window_hwnd() -> int:
+    """Find the window of the running slideshow with Win32 only.
+
+    This never touches COM, so it can be called from the GUI thread even
+    while the monitor thread is busy with PowerPoint.
+    """
+    if not win32gui:
+        return 0
+
+    def _is_slideshow(hwnd) -> bool:
+        try:
+            hwnd = int(hwnd)
+            if not hwnd or not win32gui.IsWindowVisible(hwnd):
+                return False
+            cls_name = win32gui.GetClassName(hwnd) or ""
+            if cls_name in ALL_SLIDESHOW_WINDOW_CLASSES:
+                return True
+            if _window_process_name(hwnd) not in ALL_PRESENTATION_PROCESS_NAMES:
+                return False
+            return _title_is_slideshow(win32gui.GetWindowText(hwnd) or "")
+        except Exception:
+            return False
+
+    try:
+        fg = int(win32gui.GetForegroundWindow() or 0)
+    except Exception:
+        fg = 0
+    if fg and _is_slideshow(fg):
+        return fg
+
+    found = 0
+
+    def _enum_cb(hwnd, _):
+        nonlocal found
+        if found:
+            return
+        if _is_slideshow(hwnd):
+            found = int(hwnd)
+
+    try:
+        win32gui.EnumWindows(_enum_cb, None)
+    except Exception:
+        return 0
+    return int(found or 0)
+
+
+def post_escape_key_to_window(hwnd: int) -> bool:
+    """Post an escape key press to *hwnd* without touching COM.
+
+    Used from the GUI thread so that leaving the slideshow never has to
+    wait for the monitor thread to become idle.
+    """
+    if not hwnd or not win32gui or not win32con:
+        return False
+    try:
+        hwnd = int(hwnd)
+        if not win32gui.IsWindow(hwnd):
+            return False
+        vk = int(win32con.VK_ESCAPE)
+        try:
+            scan_code = int(ctypes.windll.user32.MapVirtualKeyW(vk, 0) or 0)
+        except Exception:
+            scan_code = 0
+        win32gui.PostMessage(hwnd, win32con.WM_KEYDOWN, vk, 1 | (scan_code << 16))
+        win32gui.PostMessage(
+            hwnd,
+            win32con.WM_KEYUP,
+            vk,
+            1 | (scan_code << 16) | 0xC0000000,
+        )
+        return True
+    except Exception:
+        return False
+
 PPT_INK_COLOR_GRID = {
     (255, 255, 255): (0, 0),
     (0, 0, 0): (0, 1),
@@ -153,7 +306,7 @@ class PPTWorker(QObject):
     slideshow_hwnd_changed = Signal(int)
     restrictions_changed = Signal(bool, bool)  # protected_view, presentation_readonly
     active_kind_changed = Signal(str)
-    ink_prompt_requested = Signal()
+    presentation_app_running = Signal()
     animation_step_changed = Signal(int, int)  # click_index, click_count
     pen_color_changed = Signal(int, int, int, str)
     tool_state_sync_requested = Signal(str)
@@ -182,7 +335,10 @@ class PPTWorker(QObject):
         self._last_state_by_key = {}
         self._degraded_current = 0
         self._degraded_total = 0
-        self._pending_ink_prompt = False
+        self._last_modal_dialog_scan_at = 0.0
+        self._modal_dialog_present = False
+        self._last_presentation_app_scan_at = 0.0
+        self._presentation_app_running = False
         self._active_pointer_type = 1
         self._last_non_eraser_pointer_type = 1
         self._page_turn_times = deque()
@@ -316,32 +472,13 @@ class PPTWorker(QObject):
             name, ts = cached
             if (now - ts) < 60.0:
                 return name
-        try:
-            _, pid = win32process.GetWindowThreadProcessId(int(hwnd))
-            if not pid:
-                return ""
-            access = 0x1000
-            if hasattr(win32con, "PROCESS_QUERY_LIMITED_INFORMATION"):
-                access = int(getattr(win32con, "PROCESS_QUERY_LIMITED_INFORMATION"))
-            handle = win32api.OpenProcess(access, False, pid)
-            try:
-                exe = win32process.GetModuleFileNameEx(handle, 0) or ""
-            finally:
-                try:
-                    win32api.CloseHandle(handle)
-                except Exception:
-                    pass
-            name = self._normalize_process_name(exe)
+        name = _window_process_name(hwnd)
+        if name:
             self._process_name_cache[cache_key] = (name, now)
-            return name
-        except Exception:
-            return ""
+        return name
 
     def _title_looks_like_slideshow(self, title: str) -> bool:
-        title_lower = str(title or "").strip().lower()
-        if not title_lower:
-            return False
-        return any(hint in title_lower for hint in STRICT_SLIDESHOW_WINDOW_TITLE_HINTS)
+        return _title_is_slideshow(title)
 
     def _class_matches_kind(self, cls_name: str, kind: str | None) -> bool:
         cls = str(cls_name or "")
@@ -1882,6 +2019,15 @@ class PPTWorker(QObject):
             self._active_kind,
         )
         try:
+            # An office app that is open but not registered in the running
+            # object table would not be noticed otherwise.
+            self._detect_running_presentation_app()
+
+            # A modal dialog of the presentation app blocks every automation
+            # call, so keep this tick Win32-only while such a dialog is up.
+            if self._presentation_has_modal_dialog():
+                return
+
             # Pump COM messages before each check to ensure the STA thread
             # processes any pending COM notifications and retries.
             self._pump_com_messages()
@@ -2236,10 +2382,7 @@ class PPTWorker(QObject):
             )
             self._running = False
             self._set_active_kind(None)
-            # Do NOT reset _pending_ink_prompt here - if the ink prompt dialog
-            # is currently shown, let the user respond to it. The prompt flow
-            # will handle cleanup via _on_ink_prompt_result.
-            print(f"[Monitor] _handle_stop: _pending_ink_prompt={self._pending_ink_prompt}", flush=True)
+            print("[Monitor] _handle_stop: slideshow ended", flush=True)
             self.slideshow_ended.emit()
             try:
                 self._update_restrictions(False, False)
@@ -2653,37 +2796,10 @@ class PPTWorker(QObject):
 
         self.set_pointer_type(2)
 
-    def _apply_ink_keep(self, ss_win):
-        try:
-            view = ss_win.View
-        except Exception:
-            return
-        try:
-            annotations = getattr(view, "InkAnnotations", None)
-            if annotations is not None:
-                save_method = getattr(annotations, "Save", None)
-                if callable(save_method):
-                    save_method()
-        except Exception:
-            pass
-
-    def _apply_ink_discard(self, ss_win):
-        try:
-            view = ss_win.View
-        except Exception:
-            return
-        try:
-            erase_method = getattr(view, "EraseDrawing", None)
-            if callable(erase_method):
-                erase_method()
-        except Exception:
-            pass
-        try:
-            self._clear_ink_annotations(view)
-        except Exception:
-            pass
-
     def _clear_ink_annotations(self, view):
+        # Best effort only: "InkAnnotations" is not part of PowerPoint's object
+        # model (SlideShowView only exposes EraseDrawing), so on PowerPoint this
+        # is a no-op and the E key / EraseDrawing does the real work.
         if view is None:
             return
         try:
@@ -2707,26 +2823,85 @@ class PPTWorker(QObject):
         except Exception:
             pass
 
+    # -- Running presentation app ---------------------------------------
+    def _detect_running_presentation_app(self) -> bool:
+        """True when a window of a presentation app is open.
+
+        The check is Win32 only, so it is cheap and cannot be blocked by
+        PowerPoint.  It is the only reliable way to notice that an office
+        app was started: PowerPoint does not always register itself in the
+        running object table.
+        """
+        if not win32gui:
+            return False
+        now = time.monotonic()
+        if (
+            now - float(self._last_presentation_app_scan_at or 0.0)
+        ) < 2.0:
+            return bool(self._presentation_app_running)
+        self._last_presentation_app_scan_at = now
+
+        found = False
+
+        def _enum_cb(hwnd, _):
+            nonlocal found
+            if found:
+                return
+            try:
+                hwnd = int(hwnd)
+                if not win32gui.IsWindowVisible(hwnd):
+                    return
+                if self._get_window_process_name(hwnd) in ALL_PRESENTATION_PROCESS_NAMES:
+                    found = True
+            except Exception:
+                return
+
+        try:
+            win32gui.EnumWindows(_enum_cb, None)
+        except Exception:
+            return bool(self._presentation_app_running)
+
+        if found and not self._presentation_app_running:
+            self._presentation_app_running = True
+            try:
+                self.presentation_app_running.emit()
+            except Exception:
+                pass
+        return found
+
+    # -- Modal dialog guard ----------------------------------------------
+    def _presentation_has_modal_dialog(self) -> bool:
+        """True while the presentation app shows a modal dialog.
+
+        PowerPoint blocks every automation call while such a dialog is up,
+        so the worker skips the COM part of the tick.  The dialog itself is
+        never touched: PowerPoint owns it and the user answers it there.
+        """
+        if not win32gui:
+            return False
+        now = time.monotonic()
+        if (
+            now - float(self._last_modal_dialog_scan_at or 0.0)
+        ) < MODAL_DIALOG_SCAN_INTERVAL:
+            return bool(self._modal_dialog_present)
+        self._last_modal_dialog_scan_at = now
+        present = bool(find_presentation_modal_dialog())
+        self._modal_dialog_present = present
+        return present
+
     @Slot()
     def end_show(self):
-        print(f"[Monitor] end_show called, autoHandleInk={cfg.autoHandleInk.value}, _active_kind={self._active_kind}", flush=True)
-        # Check if we should show ink prompt first, before checking slideshow window
-        # This ensures the prompt is shown even if the slideshow window is already closing
-        # Also check if _active_kind is None but we might have a slideshow window (e.g., after cancel)
-        should_show_prompt = cfg.autoHandleInk.value and (
-            self._active_kind in {"ppt", "wps", "yozo"} or 
-            (self._active_kind is None and self._get_active_slideshow_window() is not None)
+        """Leave the slideshow.
+
+        The GUI thread normally already sent the escape key (see
+        PPTMonitor.send_exit_key_now), so this is only the fallback for the
+        case where that key was swallowed.  PowerPoint keeps ownership of
+        its own "keep ink annotations" dialog.
+        """
+        print(
+            "[Monitor] end_show fallback called, _active_kind=%s" % (self._active_kind,),
+            flush=True,
         )
-        if should_show_prompt:
-            print(f"[Monitor] Checking for ink annotations to show prompt", flush=True)
-            # Always show the prompt if autoHandleInk is enabled and we're in a supported app
-            # The actual ink handling will be done in end_show_with_ink_choice
-            if not self._pending_ink_prompt:
-                self._pending_ink_prompt = True
-                print(f"[Monitor] Emitting ink_prompt_requested", flush=True)
-                self.ink_prompt_requested.emit()
-            return
-        
         try:
             ss_win = self._get_active_slideshow_window()
             view = getattr(ss_win, "View", None) if ss_win is not None else None
@@ -2737,59 +2912,6 @@ class PPTWorker(QObject):
                 return
         except Exception as e:
             self._note_error("end_show_com", e)
-        try:
-            self._control_mode = "win32"
-            if self._send_linux_shortcut_to_slideshow("Escape"):
-                return
-            self._send_vk_to_slideshow(win32con.VK_ESCAPE if win32con else 0x1B)
-        except Exception:
-            pass
-
-    @Slot(bool)
-    def end_show_with_ink_choice(self, keep):
-        print(f"[Monitor] end_show_with_ink_choice called, keep={keep}", flush=True)
-        self._pending_ink_prompt = False
-        try:
-            app = self._get_active_app()
-            ss_win = self._get_active_slideshow_window()
-            print(f"[Monitor] app={app}, ss_win={ss_win}", flush=True)
-            if app and ss_win is not None:
-                original_alerts = None
-                try:
-                    original_alerts = app.DisplayAlerts
-                except Exception:
-                    original_alerts = None
-                try:
-                    # ppAlertsNone = 1, ppAlertsAll = 2.
-                    # Set to 1 to suppress PowerPoint's native ink prompt since we already asked.
-                    app.DisplayAlerts = 1
-                except Exception:
-                    pass
-                if keep:
-                    self._apply_ink_keep(ss_win)
-                else:
-                    self._apply_ink_discard(ss_win)
-                try:
-                    ss_win.View.Exit()
-                except Exception as e:
-                    print(f"[Monitor] Error exiting slideshow: {e}", flush=True)
-                try:
-                    if original_alerts is not None:
-                        app.DisplayAlerts = original_alerts
-                    else:
-                        # Default to all alerts if we can't restore
-                        app.DisplayAlerts = 2
-                except Exception:
-                    pass
-                self._control_mode = "com"
-                return
-            else:
-                print(f"[Monitor] No active slideshow window, skipping ink handling", flush=True)
-        except Exception as e:
-            self._note_error("end_show_ink", e)
-            print(f"[Monitor] Error in end_show_with_ink_choice: {e}", flush=True)
-        # If we reach here, either there was no slideshow window or an error occurred
-        # Try to exit using alternative methods
         try:
             self._control_mode = "win32"
             if self._send_linux_shortcut_to_slideshow("Escape"):
@@ -3069,6 +3191,8 @@ class PPTMonitor(QObject):
     restrictions_changed = Signal(bool, bool)
     animation_step_changed = Signal(int, int)  # click_index, click_count
     pen_color_changed = Signal(int, int, int, str)
+    active_kind_changed = Signal(str)
+    presentation_app_running = Signal()
 
     # Internal signals to worker
     _req_start = Signal()
@@ -3077,7 +3201,6 @@ class PPTMonitor(QObject):
     _req_prev = Signal()
     _req_clear = Signal()
     _req_end = Signal()
-    _req_end_with_ink = Signal(bool)
     _req_ptr_type = Signal(int)
     _req_pen_color = Signal(int, int, int)
     _req_goto = Signal(int)
@@ -3102,7 +3225,7 @@ class PPTMonitor(QObject):
         self._worker.thumbnail_generated.connect(self.thumbnail_generated)
         self._worker.restrictions_changed.connect(self.restrictions_changed)
         self._worker.active_kind_changed.connect(self._on_active_kind_changed)
-        self._worker.ink_prompt_requested.connect(self._do_show_ink_prompt, Qt.QueuedConnection)
+        self._worker.presentation_app_running.connect(self.presentation_app_running)
         self._worker.animation_step_changed.connect(self.animation_step_changed)
         self._worker.pen_color_changed.connect(self.pen_color_changed)
         self._worker.tool_state_sync_requested.connect(self._sync_overlay_tool_state)
@@ -3116,7 +3239,6 @@ class PPTMonitor(QObject):
         self._req_prev.connect(self._worker.go_previous)
         self._req_clear.connect(self._worker.clear_screen)
         self._req_end.connect(self._worker.end_show)
-        self._req_end_with_ink.connect(self._worker.end_show_with_ink_choice)
         self._req_ptr_type.connect(self._worker.set_pointer_type)
         self._req_pen_color.connect(self._worker.set_pen_color)
         self._req_goto.connect(self._worker.go_to_slide)
@@ -3132,38 +3254,37 @@ class PPTMonitor(QObject):
         self._slideshow_hwnd = 0
         self._overlay = None
         self._active_kind = None
-        self._pending_ink_prompt = False
 
         self._thread.start()
 
     def __del__(self):
-        self.stop_monitoring()
+        try:
+            self.stop_monitoring()
+        except Exception:
+            pass
 
     def start_monitoring(self):
         self._req_start.emit()
 
     def stop_monitoring(self):
-        if self._thread.isRunning():
-            self._req_stop.emit()
-            self._thread.wait(2000)  # Wait for worker to stop and thread to quit
-            if self._thread.isRunning():
-                self._thread.terminate()
-                self._thread.wait()
+        try:
+            thread = getattr(self, "_thread", None)
+            if thread is None:
+                return
+            if thread.isRunning():
+                self._req_stop.emit()
+                thread.wait(2000)  # Wait for worker to stop and thread to quit
+                if thread.isRunning():
+                    thread.terminate()
+                    thread.wait()
+        except RuntimeError:
+            # The Qt thread object was already deleted during shutdown.
+            pass
 
     def set_overlay(self, overlay):
         if self._overlay is overlay:
             return
-        if self._overlay:
-            try:
-                self._overlay.ink_prompt_result.disconnect(self._on_ink_prompt_result)
-            except Exception:
-                pass
         self._overlay = overlay
-        if overlay:
-            try:
-                overlay.ink_prompt_result.connect(self._on_ink_prompt_result)
-            except Exception:
-                pass
 
     # --- Public API (Async) ---
     def go_next(self):
@@ -3177,6 +3298,51 @@ class PPTMonitor(QObject):
 
     def end_show(self):
         self._req_end.emit()
+
+    def slideshow_window_visible(self) -> bool:
+        """True while a slideshow window of a presentation app exists.
+
+        This is a plain Win32 check, so it does not depend on the monitor
+        thread being idle.
+        """
+        try:
+            return bool(find_slideshow_window_hwnd())
+        except Exception:
+            return False
+
+    def presentation_dialog_visible(self) -> bool:
+        """True while the presentation app shows a modal dialog.
+
+        PowerPoint uses such a dialog to ask about the ink annotations.
+        The GUI thread uses this to tell "the exit is under way" apart from
+        "the escape key did not work".
+        """
+        try:
+            return bool(find_presentation_modal_dialog())
+        except Exception:
+            return False
+
+    def send_exit_key_now(self) -> bool:
+        """Send the escape key to the slideshow window right now.
+
+        This runs on the GUI thread and uses Win32 only, so leaving the
+        slideshow never has to wait for the monitor thread to become idle.
+        """
+        hwnd = 0
+        try:
+            hwnd = int(self._slideshow_hwnd or 0)
+        except Exception:
+            hwnd = 0
+        if not hwnd:
+            # In COM mode the monitor may not have cached a window handle,
+            # so look the slideshow window up with Win32 before giving up.
+            try:
+                hwnd = int(find_slideshow_window_hwnd() or 0)
+            except Exception:
+                hwnd = 0
+        if not hwnd:
+            return False
+        return post_escape_key_to_window(hwnd)
 
     def set_pointer_type(self, ptr_type):
         self._req_ptr_type.emit(ptr_type)
@@ -3198,34 +3364,10 @@ class PPTMonitor(QObject):
 
     def _on_active_kind_changed(self, kind):
         self._active_kind = kind or None
-
-    def _do_show_ink_prompt(self):
-        print(f"[Monitor] _do_show_ink_prompt called, _pending_ink_prompt={self._pending_ink_prompt}, _overlay={self._overlay}", flush=True)
-        if self._pending_ink_prompt:
-            print("[Monitor] Already pending, returning", flush=True)
-            return
-        self._pending_ink_prompt = True
-        if self._overlay:
-            try:
-                print("[Monitor] Calling overlay.show_ink_prompt()", flush=True)
-                self._overlay.show_ink_prompt()
-            except Exception as e:
-                print(f"[Monitor] show_ink_prompt failed: {e}", flush=True)
-                self._pending_ink_prompt = False
-                self._req_end_with_ink.emit(False)
-        else:
-            print("[Monitor] No overlay, emitting True", flush=True)
-            self._pending_ink_prompt = False
-            self._req_end_with_ink.emit(True)
-
-    def _on_ink_prompt_result(self, keep):
-        print(f"[Monitor] _on_ink_prompt_result called, keep={keep}", flush=True)
-        if not self._pending_ink_prompt:
-            print("[Monitor] No pending ink prompt, returning", flush=True)
-            return
-        self._pending_ink_prompt = False
-        print(f"[Monitor] Emitting _req_end_with_ink with keep={keep}", flush=True)
-        self._req_end_with_ink.emit(bool(keep))
+        try:
+            self.active_kind_changed.emit(self._active_kind or "")
+        except Exception:
+            pass
 
     def _sync_overlay_tool_state(self, tool: str):
         if not self._overlay:

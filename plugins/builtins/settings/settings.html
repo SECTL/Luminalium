@@ -6,14 +6,31 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
   <title>Settings</title>
   <link rel="stylesheet" href="settings_primitives.css">
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script>
     // --- Global Variable Declarations (must be at the top to avoid TDZ errors) ---
     let searchIndex = [];
+    let searchIndexDirty = true;
+    let searchDebounceTimer = null;
     let preSearchSectionId = null;
     let CURRENT_PLATFORM = 'unknown';
-    let systemThemeCheckInterval = null;
     let lastAppliedThemeVariant = null;
+    // The settings page calls into the helpers below while the body script is
+    // still being evaluated, so these have to live in the global block: a
+    // declaration further down would hit the temporal dead zone.
+    const rangeMetricsCache = new WeakMap();
+    let rangeMetricsEpoch = 0;
+    let layoutRefreshScheduled = false;
+    const TASKBAR_PREVIEW_INTERVAL_MS = 5000;
+    let taskbarPreviewSignature = "";
+    const PERFORMANCE_OVERLAY_AUTO = (() => {
+      try {
+        if (window.__LUMINALIUM_PERF_OVERLAY === true) return true;
+        return new URLSearchParams(window.location.search).has("perfOverlay");
+      } catch (error) {
+        return false;
+      }
+    })();
 
     // --- Search Functionality ---
     function initSearch() {
@@ -52,7 +69,23 @@
       return animationsDisabled() ? 0 : ms;
     }
 
+    function invalidateSearchIndex() {
+      searchIndexDirty = true;
+    }
+
+    function scheduleSearch(query) {
+      if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => {
+        searchDebounceTimer = null;
+        performSearch(query);
+      }, 120);
+    }
+
     function buildSearchIndex() {
+      // Building the index walks every settings item and reads layout dependent
+      // properties, so it is cached and only rebuilt when the DOM, the labels
+      // or the active section changed.
+      if (!searchIndexDirty && searchIndex.length) return searchIndex;
       searchIndex = [];
       const sections = document.querySelectorAll('.section:not(#section-search)');
       sections.forEach(section => {
@@ -61,14 +94,14 @@
         // Find sidebar item name
         const sidebarId = sectionId.replace('section-', '');
         const sidebarItem = document.querySelector(`.sidebar-item[data-section="${sidebarId}"]`);
-        const sectionName = sidebarItem ? sidebarItem.innerText.trim() : '';
+        const sectionName = sidebarItem ? sidebarItem.textContent.trim() : '';
 
         // Iterate through section children to handle Groups
         let currentGroupName = '';
 
         Array.from(section.children).forEach(child => {
           if (child.classList.contains('group-title')) {
-            currentGroupName = child.innerText.trim();
+            currentGroupName = child.textContent.trim();
           } else if (child.classList.contains('settings-group') || child.classList.contains('pen-content')) {
             const items = child.querySelectorAll('.settings-item');
             items.forEach(item => {
@@ -100,6 +133,8 @@
           }
         });
       });
+      searchIndexDirty = false;
+      return searchIndex;
     }
 
     function performSearch(query) {
@@ -209,6 +244,10 @@
     function clearSearch() {
       const input = document.getElementById('search-input');
       input.value = '';
+      if (searchDebounceTimer) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+      }
       performSearch('');
       input.focus();
     }
@@ -272,7 +311,7 @@
     // Moved to applyI18n() to ensure DOM and I18N are ready
     // initSearch();
   </script>
-  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
   <style>
     /* Lock Screen - Adapted from dialog.html */
     .lock-overlay {
@@ -566,7 +605,24 @@
     :root[data-disable-animations="true"] *::before,
     :root[data-disable-animations="true"] *::after {
       transition: none !important;
+      animation: none !important;
       scroll-behavior: auto !important;
+    }
+
+    /* "Disable animations" doubles as the low-effects switch: drop every
+       glass/blur surface so the compositor stays cheap and flicker-free. */
+    :root[data-disable-animations="true"] .lock-overlay,
+    :root[data-disable-animations="true"] .performance-overlay-card,
+    :root[data-disable-animations="true"] .toolbar-preview-bar,
+    :root[data-disable-animations="true"] #status-bar,
+    :root[data-disable-animations="true"] .about-main-logo::before,
+    :root[data-disable-animations="true"] .toast-container,
+    :root[data-disable-animations="true"] .toast-container .toast-text,
+    :root[data-disable-animations="true"] .modal-overlay,
+    :root[data-disable-animations="true"] .custom-context-menu,
+    :root[data-disable-animations="true"] .preview-taskbar {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
     }
 
     body {
@@ -625,7 +681,7 @@
       font-size: 13px;
       cursor: pointer;
       color: var(--text-secondary);
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
     }
 
     .theme-option.active {
@@ -655,7 +711,7 @@
       aspect-ratio: 16/10;
       border-radius: 8px;
       border: 1px solid var(--border-color);
-      transition: all 0.2s;
+      transition: transform 0.12s, box-shadow 0.12s;
       position: relative;
       display: flex;
       box-shadow: var(--shadow-main);
@@ -896,7 +952,7 @@
       aspect-ratio: 16/10;
       border-radius: 10px;
       border: 1px solid var(--border-color);
-      transition: all 0.2s;
+      transition: transform 0.12s, box-shadow 0.12s;
       position: relative;
       display: flex;
       box-shadow: var(--shadow-main);
@@ -1216,7 +1272,7 @@
       color: var(--text-secondary);
       border-radius: 10px;
       cursor: pointer;
-      transition: all 0.2s cubic-bezier(0.25, 1, 0.5, 1);
+      transition: color 0.12s, background-color 0.12s;
       display: flex;
       align-items: center;
       gap: 12px;
@@ -1452,18 +1508,23 @@
 
     .section.active {
       display: block;
-      animation: slideUpFadeIn 0.3s cubic-bezier(0.1, 0.9, 0.2, 1) forwards;
+      animation: sectionFadeIn 0.18s ease-out forwards;
+    }
+
+    #section-storage.active {
+      opacity: 1;
+      transform: none;
+      animation: none;
+      transition: none;
     }
 
     @keyframes sectionFadeIn {
       from {
         opacity: 0;
-        transform: translateY(15px);
       }
 
       to {
         opacity: 1;
-        transform: translateY(0);
       }
     }
 
@@ -1542,7 +1603,6 @@
       justify-content: space-between;
       min-height: 60px;
       border-bottom: none;
-      transition: background 0.15s;
     }
 
     .settings-item:last-child {
@@ -1571,7 +1631,13 @@
     }
 
     .settings-item:hover {
-      background: var(--item-hover);
+      background-color: var(--item-hover);
+    }
+
+    /* While the wheel scrolls, the rows slide under a still cursor and the
+       :hover highlight would flash from row to row. */
+    .is-scrolling :is(.settings-item, .backup-item):hover {
+      background-color: transparent;
     }
 
     .version-card {
@@ -2117,6 +2183,24 @@
       animation: slideUpFadeIn 0.3s cubic-bezier(0.1, 0.9, 0.2, 1) forwards;
     }
 
+    #section-storage .pivot-content.active {
+      animation: none;
+    }
+
+    #section-storage .pivot-item,
+    #section-storage .settings-button {
+      transition: none;
+    }
+
+    #section-storage .pivot-item:active,
+    #section-storage .settings-button:active {
+      transform: none;
+    }
+
+    #section-storage .pivot-item.active::after {
+      animation: none;
+    }
+
     .storage-disk-overview {
       display: flex;
       flex-direction: column;
@@ -2146,16 +2230,15 @@
       background: var(--text-secondary);
       opacity: 0.4;
       border-radius: 5px;
-      transition: width 0.6s cubic-bezier(0.16, 1, 0.3, 1);
     }
 
     .storage-disk-bar-luminalium {
       position: absolute;
       top: 0;
+      left: 0;
       height: 100%;
       background: var(--accent-blue);
       border-radius: 5px;
-      transition: width 0.6s cubic-bezier(0.16, 1, 0.3, 1), left 0.6s cubic-bezier(0.16, 1, 0.3, 1);
     }
 
     .storage-disk-legend {
@@ -2180,9 +2263,27 @@
     }
 
     .storage-disk-summary {
+      min-block-size: 1.5em;
       font-size: 13px;
       color: var(--text-secondary);
       line-height: 1.5;
+    }
+
+    .storage-refresh-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-inline-start: 12px;
+    }
+
+    .storage-refresh-status {
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    #storage-refresh-button:disabled {
+      opacity: 0.6;
+      cursor: default;
     }
 
     .storage-breakdown-list {
@@ -2221,6 +2322,11 @@
 
     .storage-cleanup-btn {
       white-space: nowrap;
+    }
+
+    .storage-cleanup-btn:disabled {
+      opacity: 0.4;
+      cursor: default;
     }
 
     .storage-cleanup-btn.cleaning {
@@ -2330,11 +2436,10 @@
       align-items: center;
       padding: 16px 20px;
       border-bottom: 1px solid var(--divider);
-      transition: background 0.15s;
     }
 
     .backup-item:hover {
-      background: var(--item-hover);
+      background-color: var(--item-hover);
     }
 
     .backup-item:last-child {
@@ -2401,44 +2506,19 @@
 
     .storage-toast {
       position: fixed;
-      inset: 0;
-      background: rgba(0, 0, 0, 0.32);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
+      inset-inline-end: 24px;
+      inset-block-end: 24px;
+      max-inline-size: calc(100% - 48px);
       z-index: 9999;
-      opacity: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      transition: opacity 0.3s cubic-bezier(0.25, 1, 0.5, 1);
-      pointer-events: none;
-    }
-
-    .storage-toast.visible {
-      opacity: 1;
-    }
-
-    .storage-toast .toast-content {
-      position: relative;
-      color: #FFFFFF;
-      font-size: 16px;
+      color: var(--text-primary);
+      font-size: 14px;
       font-weight: 500;
-      text-align: center;
-      padding: 12px 28px;
-      border-radius: 14px;
-      background: rgba(30, 30, 30, 0.72);
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      border: 0.5px solid rgba(255, 255, 255, 0.12);
-      scale: 0.92;
-      opacity: 0;
-      transition: opacity 0.22s cubic-bezier(0.25, 1, 0.5, 1),
-                  scale 0.22s cubic-bezier(0.25, 1, 0.5, 1);
-    }
-
-    .storage-toast.visible .toast-content {
-      opacity: 1;
-      scale: 1;
+      overflow-wrap: anywhere;
+      padding: 12px 20px;
+      border-radius: 12px;
+      background: var(--bg-surface);
+      border: 1px solid var(--divider);
+      pointer-events: none;
     }
 
     .update-header {
@@ -3145,7 +3225,7 @@
       border-radius: 12px;
       padding: 12px;
       border: 2px solid transparent;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       background: var(--bg-app);
     }
 
@@ -3206,7 +3286,7 @@
       align-items: center;
       gap: 14px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s;
       border-bottom: none;
     }
 
@@ -3545,7 +3625,7 @@
       background-size: 18px;
       cursor: pointer;
       min-width: 140px;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
     }
 
     .styled-select:hover {
@@ -3602,7 +3682,7 @@
       font-family: inherit;
       font-size: 13px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s;
       min-height: 36px;
     }
 
@@ -3688,7 +3768,7 @@
       font-family: inherit;
       font-size: 13px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       min-height: 32px;
     }
 
@@ -3894,7 +3974,7 @@
       border-radius: 8px;
       font-size: 13px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       color: var(--text-secondary);
       position: relative;
       z-index: 1;
@@ -4059,7 +4139,7 @@
       box-shadow: var(--shadow-main);
       overflow: hidden;
       cursor: pointer;
-      transition: all 0.2s cubic-bezier(0.25, 1, 0.5, 1);
+      transition: transform 0.12s, box-shadow 0.12s;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -4997,7 +5077,7 @@
       font-family: inherit;
       font-size: 13px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       min-height: 32px;
     }
 
@@ -5133,7 +5213,7 @@
     .pos-area {
       position: absolute;
       background: rgba(50, 117, 245, 0.05);
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       cursor: pointer;
       z-index: 1;
     }
@@ -5242,7 +5322,7 @@
       font-size: 13px;
       cursor: pointer;
       border: 1px solid var(--divider);
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
     }
 
     .pos-label:hover {
@@ -5255,27 +5335,30 @@
       border-color: var(--accent-blue);
     }
 
-    /* Gradient blur overlay */
+    /* Top fade of the scroll area.
+       This used to be a sticky backdrop-filter + mask-image surface, which made
+       Chromium re-blur the whole band on every scroll frame. A plain gradient
+       looks the same and costs nothing to composite. */
     .content-blur-overlay {
       position: sticky;
       top: 0;
       left: 0;
       right: 0;
       height: 60px;
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      mask-image: linear-gradient(to bottom, black 20%, transparent 100%);
-      -webkit-mask-image: linear-gradient(to bottom, black 20%, transparent 100%);
+      background: linear-gradient(to bottom, var(--bg-surface) 20%, transparent 100%);
       z-index: 99;
       pointer-events: none;
       flex-shrink: 0;
       margin-bottom: -60px;
       opacity: 0;
-      transition: opacity 0.2s ease;
     }
 
     .content-blur-overlay.visible {
       opacity: 1;
+    }
+
+    .content:has(#section-storage.active) .content-blur-overlay {
+      display: none;
     }
 
     /* Content wrapper for padding */
@@ -5442,7 +5525,7 @@
       background: var(--bg-surface);
       border-radius: 12px;
       border: 1px solid var(--divider);
-      transition: all 0.2s;
+      transition: border-color 0.12s, box-shadow 0.12s;
       box-shadow: var(--shadow-main);
     }
 
@@ -5640,7 +5723,7 @@
               d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" />
           </svg>
           <input type="text" class="search-input" id="search-input" placeholder="Search settings..."
-            data-i18n-placeholder="search.placeholder" oninput="performSearch(this.value)">
+            data-i18n-placeholder="search.placeholder" oninput="scheduleSearch(this.value)">
           <svg class="search-clear" id="search-clear" viewBox="0 0 24 24" onclick="clearSearch()">
             <path
               d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
@@ -6685,7 +6768,10 @@
                     <span class="item-label" data-i18n="storage.diskUsage.label">磁盘占用</span>
                     <span class="item-desc" data-i18n="storage.diskUsage.desc">查看 Luminalium 各目录的硬盘占用情况</span>
                   </div>
-                  <button class="settings-button" onclick="refreshStorageInfo(true)" data-i18n="storage.refresh">刷新</button>
+                  <div class="storage-refresh-controls">
+                    <span class="storage-refresh-status" id="storage-refresh-status" role="status"></span>
+                    <button class="settings-button" id="storage-refresh-button" onclick="refreshStorageInfo(true)" data-i18n="storage.refresh">刷新</button>
+                  </div>
                 </div>
                 <div id="storage-disk-overview" class="storage-disk-overview">
                   <div class="storage-disk-bar-container">
@@ -6829,14 +6915,6 @@
                   <option value="Screen 3" data-i18n="general.overlayScreen.screen3">显示器 3</option>
                 </select>
               </div>
-            </div>
-            <div class="settings-item" onclick="toggleSwitch('PPT', 'AutoHandleInk')">
-              <div class="item-info">
-                <span class="item-label" data-i18n="interaction.autoHandleInk.label">自动处理墨迹</span>
-                <span class="item-desc" data-i18n="interaction.autoHandleInk.desc">结束放映时自动处理 PowerPoint
-                  的"是否保留墨迹"提示，减少手动确认</span>
-              </div>
-              <div class="switch" id="sw-PPT-AutoHandleInk"></div>
             </div>
             <div class="settings-item" onclick="toggleSwitch('General', 'UseNativeTitleBar')">
               <div class="item-info">
@@ -11943,14 +12021,15 @@
       contents.forEach(el => {
         el.classList.toggle('active', el.dataset.pivotContent === tabId);
       });
-      if (tabId === 'storage') {
-        refreshStorageInfo();
-      }
-      if (tabId === 'archive') {
-        loadProfiles();
-      }
-      if (tabId === 'backup') {
-        loadBackups();
+      loadActiveStorageTab();
+    }
+
+    function loadActiveStorageTab() {
+      const tab = document.querySelector('#section-storage.active .pivot-item.active');
+      switch (tab?.dataset.pivot) {
+        case 'storage': refreshStorageInfo(); break;
+        case 'archive': loadProfiles(); break;
+        case 'backup': loadBackups(); break;
       }
     }
 
@@ -11968,45 +12047,53 @@
         toast = document.createElement('div');
         toast.id = 'storage-toast';
         toast.className = 'storage-toast';
+        toast.setAttribute('role', 'status');
         document.body.appendChild(toast);
       }
-      toast.innerHTML = '<div class="toast-content">' + message + '</div>';
-      toast.classList.add('visible');
+      toast.textContent = message;
+      toast.hidden = false;
       clearTimeout(toast._timer);
       toast._timer = setTimeout(() => {
-        toast.classList.remove('visible');
+        toast.hidden = true;
+        toast.textContent = '';
       }, 1600);
     }
 
-    async function refreshStorageInfo(force) {
+    async function refreshStorageInfo(force = false) {
       if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_storage_info) return;
 
-      const refreshBtn = document.querySelector('#section-storage .settings-button[onclick="refreshStorageInfo(true)"]');
-      if (force && refreshBtn) {
-        refreshBtn.disabled = true;
-        refreshBtn.style.opacity = '0.6';
-      }
+      const refreshBtn = document.getElementById('storage-refresh-button');
+      if (refreshBtn.disabled && !force) return;
+      refreshBtn.disabled = true;
 
       try {
-        const info = await window.pywebview.api.get_storage_info(!!force);
-        _applyStorageInfo(info);
-        if (info.partial) {
-          showStorageToast(getText('storage.calculating') || '正在计算目录大小...');
+        const info = await window.pywebview.api.get_storage_info(force);
+        if (info?.partial) {
+          // A fast scan may have delivered its final numbers already.
+          if (refreshBtn.disabled) {
+            setStorageText('storage-refresh-status', getText('storage.calculating') || '正在计算目录大小...');
+          }
+          return;
         }
+        finishStorageRefresh(info);
       } catch (e) {
         console.error('Failed to refresh storage info:', e);
-      } finally {
-        if (refreshBtn) {
-          refreshBtn.disabled = false;
-          refreshBtn.style.opacity = '';
-        }
+        finishStorageRefresh();
       }
     }
 
-    window._onStorageFullInfo = function(info) {
+    function setStorageText(id, text) {
+      const el = document.getElementById(id);
+      if (el && el.textContent !== text) el.textContent = text;
+    }
+
+    function finishStorageRefresh(info) {
+      document.getElementById('storage-refresh-button').disabled = false;
+      setStorageText('storage-refresh-status', '');
       _applyStorageInfo(info);
-      showStorageToast(getText('storage.completed') || '目录大小计算完成');
-    };
+    }
+
+    window._onStorageFullInfo = finishStorageRefresh;
 
     function _applyStorageInfo(info) {
       if (!info || !info.disk) return;
@@ -12026,55 +12113,24 @@
       const usedBar = document.getElementById('storage-disk-bar-used');
       const luminaliumBar = document.getElementById('storage-disk-bar-luminalium');
       if (usedBar) usedBar.style.width = usedPercent + '%';
-      if (luminaliumBar) {
-        luminaliumBar.style.left = '0%';
-        luminaliumBar.style.width = luminaliumPercent + '%';
-      }
+      if (luminaliumBar) luminaliumBar.style.width = luminaliumPercent + '%';
 
-      const summaryEl = document.getElementById('storage-disk-summary');
-      if (summaryEl) {
-        const template = getText('storage.diskSummary') || '磁盘总容量 {total}，已使用 {used}，Luminalium 占用 {luminaliumSize}';
-        summaryEl.textContent = template
-          .replace('{total}', formatBytes(diskTotal))
-          .replace('{used}', formatBytes(diskUsed))
-          .replace('{luminaliumSize}', formatBytes(luminaliumTotal));
-      }
+      const template = getText('storage.diskSummary') || '磁盘总容量 {total}，已使用 {used}，Luminalium 占用 {luminaliumSize}';
+      const summary = template
+        .replace('{total}', formatBytes(diskTotal))
+        .replace('{used}', formatBytes(diskUsed))
+        .replace('{luminaliumSize}', formatBytes(luminaliumTotal));
+      setStorageText('storage-disk-summary', summary);
+      setStorageText('storage-local-size', formatBytes(localSize));
+      setStorageText('storage-updatebak-size', formatBytes(updateBakSize));
+      setStorageText('storage-appdir-size', formatBytes(appDirSize));
+      setStorageText('storage-updatecache-size', formatBytes(updateCacheSizeCalc));
 
-      const localSizeEl = document.getElementById('storage-local-size');
-      if (localSizeEl) localSizeEl.textContent = formatBytes(localSize);
+      const cleanupBakBtn = document.querySelector('#storage-cleanup-updatebak .storage-cleanup-btn');
+      if (cleanupBakBtn) cleanupBakBtn.disabled = !info.updateBak?.exists;
 
-      const updateBakSizeEl = document.getElementById('storage-updatebak-size');
-      if (updateBakSizeEl) updateBakSizeEl.textContent = formatBytes(updateBakSize);
-
-      const appDirSizeEl = document.getElementById('storage-appdir-size');
-      if (appDirSizeEl) appDirSizeEl.textContent = formatBytes(appDirSize);
-
-      const updateCacheSizeEl = document.getElementById('storage-updatecache-size');
-      if (updateCacheSizeEl) updateCacheSizeEl.textContent = formatBytes(updateCacheSizeCalc);
-
-      const cleanupBakItem = document.getElementById('storage-cleanup-updatebak');
-      if (cleanupBakItem) {
-        const btn = cleanupBakItem.querySelector('.storage-cleanup-btn');
-        if (btn && info.updateBak && !info.updateBak.exists) {
-          btn.disabled = true;
-          btn.style.opacity = '0.4';
-        } else if (btn) {
-          btn.disabled = false;
-          btn.style.opacity = '';
-        }
-      }
-
-      const cleanupCacheItem = document.getElementById('storage-cleanup-updatecache');
-      if (cleanupCacheItem) {
-        const btn = cleanupCacheItem.querySelector('.storage-cleanup-btn');
-        if (btn && info.updateCache && !info.updateCache.exists) {
-          btn.disabled = true;
-          btn.style.opacity = '0.4';
-        } else if (btn) {
-          btn.disabled = false;
-          btn.style.opacity = '';
-        }
-      }
+      const cleanupCacheBtn = document.querySelector('#storage-cleanup-updatecache .storage-cleanup-btn');
+      if (cleanupCacheBtn) cleanupCacheBtn.disabled = !info.updateCache?.exists;
 
       const updatedAtEl = document.getElementById('storage-updated-at');
       if (updatedAtEl && info.updatedAt) {
@@ -12093,6 +12149,14 @@
       } catch (e) {
         console.error('Failed to load profiles:', e);
       }
+    }
+
+    const storageListMarkup = new WeakMap();
+
+    function updateStorageList(listEl, html) {
+      if (storageListMarkup.get(listEl) === html) return;
+      listEl.innerHTML = html;
+      storageListMarkup.set(listEl, html);
     }
 
     function _renderProfiles(data) {
@@ -12141,7 +12205,7 @@
         html += '</div>';
       }
 
-      listEl.innerHTML = html;
+      updateStorageList(listEl, html);
     }
 
     function createProfileDialog() {
@@ -12281,7 +12345,7 @@
 
       const backups = data.backups || [];
       if (backups.length === 0) {
-        listEl.innerHTML = '<div class="backup-empty"><span>' + (getText('backup.empty') || '暂无备份') + '</span></div>';
+        updateStorageList(listEl, '<div class="backup-empty"><span data-i18n="backup.empty">' + (getText('backup.empty') || '暂无备份') + '</span></div>');
         return;
       }
 
@@ -12315,7 +12379,7 @@
         html += '</div>';
         html += '</div>';
       }
-      listEl.innerHTML = html;
+      updateStorageList(listEl, html);
     }
 
     async function _getProfileOptions() {
@@ -12789,8 +12853,19 @@
       position: "bottom",
       size_percent: 0
     };
+    // Screen capture is expensive (grab + PNG encode on the GUI thread) and the
+    // result has to be re-decoded by the web view, so the preview is refreshed
+    // only while it is on screen and only when the capture really changed
+    // (TASKBAR_PREVIEW_INTERVAL_MS / taskbarPreviewSignature live in the
+    // global block above).
+    function isTaskbarPreviewSectionActive() {
+      const section = document.getElementById("section-window");
+      return !!section && section.classList.contains("active");
+    }
 
     function updateTaskbarPreview() {
+      if (document.hidden || !isTaskbarPreviewSectionActive()) return;
+
       const screenSel = document.getElementById("sel-Overlay-OverlayScreen");
       const screenName = screenSel ? screenSel.value : "Auto";
       const screenEl = document.getElementById("preview-wallpaper-screen");
@@ -12800,6 +12875,13 @@
           const img = document.getElementById("preview-taskbar-real");
           const fake = document.querySelector(".preview-taskbar");
           if (!img) return;
+
+          // Nothing to repaint when the capture is identical to the last one.
+          const signature = (res && res.is_visible && res.image)
+            ? "1|" + (res.position || "bottom") + "|" + (res.size_percent || 0) + "|" + res.image.length
+            : "0";
+          if (signature === taskbarPreviewSignature) return;
+          taskbarPreviewSignature = signature;
 
           if (res && res.is_visible && res.image) {
             taskbarInfoCache = {
@@ -13304,9 +13386,20 @@
       }
 
       updateTaskbarPreview();
-      if (!taskbarRefreshTimer) {
-        taskbarRefreshTimer = setInterval(updateTaskbarPreview, 1000);
+      if (isTaskbarPreviewSectionActive()) {
+        startTaskbarPreviewPolling();
       }
+    }
+
+    function startTaskbarPreviewPolling() {
+      if (taskbarRefreshTimer) return;
+      taskbarRefreshTimer = setInterval(updateTaskbarPreview, TASKBAR_PREVIEW_INTERVAL_MS);
+    }
+
+    function stopTaskbarPreviewPolling() {
+      if (!taskbarRefreshTimer) return;
+      clearInterval(taskbarRefreshTimer);
+      taskbarRefreshTimer = null;
     }
 
     function applyTimerFullscreenBehavior(value, save) {
@@ -13579,9 +13672,18 @@
           sections.forEach(function (sec) {
             sec.classList.toggle("active", sec.id === "section-" + key);
           });
-          requestAnimationFrame(updateAllRangeVisuals);
+          scheduleLayoutRefresh();
+          invalidateSearchIndex();
+          if (key === "window") {
+            // Refresh the preview straight away instead of waiting for the
+            // first poll tick.
+            updateTaskbarPreview();
+            startTaskbarPreviewPolling();
+          } else {
+            stopTaskbarPreviewPolling();
+          }
           if (key === "storage") {
-            setTimeout(refreshStorageInfo, 100);
+            loadActiveStorageTab();
           }
           if (title) {
             const textKey = "section." + key;
@@ -13598,6 +13700,7 @@
     }
 
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', e => {
+      lastAppliedThemeVariant = getSystemThemeVariant();
       if (settings.Appearance?.ThemeMode === 'Auto') {
         applySettingsToUI();
       }
@@ -13692,7 +13795,7 @@
 
     let settings = window.initialSettings || {
       General: { RunAtStartup: false, AutoShowOverlay: true, DisableAnimations: false, CompatibilityMode: false, Language: "zh-CN" },
-      PPT: { AutoHandleInk: true, PenMode: "com" },
+      PPT: { PenMode: "com" },
       Overlay: { ShowStatusBar: true, ClearMode: "slide" },
       Toolbar: { ShowClear: true, ShowToolbarText: true, ShowToolbarTooltip: true },
       Window: { TimerFullscreenBehavior: "fullscreen" },
@@ -13708,6 +13811,7 @@
     const onPywebviewReady = () => {
       if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_settings) return;
 
+      loadActiveStorageTab();
       requestSystemFonts();
       loadSelfPenSettings();
 
@@ -13827,31 +13931,14 @@
     }
 
     function initializeThemeMonitoring() {
-      // Monitor system theme changes when in Auto mode
-      if (systemThemeCheckInterval) {
-        clearInterval(systemThemeCheckInterval);
-      }
-
-      systemThemeCheckInterval = setInterval(() => {
-        const themeMode = settings.Appearance?.ThemeMode;
-        if (themeMode === 'Auto') {
-          const currentVariant = getSystemThemeVariant();
-          if (currentVariant !== lastAppliedThemeVariant) {
-            lastAppliedThemeVariant = currentVariant;
-            // Re-apply theme to reflect system change
-            const themeId = settings.Appearance?.ThemeId || 'default';
-            ThemeSystem.applyTheme(themeId, themeMode);
-            console.log(`[Settings] System theme changed to ${currentVariant}, updating UI`);
-          }
-        }
-      }, 500); // Check every 500ms
+      // System theme changes are handled by the matchMedia 'change' listener
+      // below. The old 500ms poll only caused periodic wake-ups and repeated
+      // re-theming, so it is gone.
+      lastAppliedThemeVariant = getSystemThemeVariant();
     }
 
     function stopThemeMonitoring() {
-      if (systemThemeCheckInterval) {
-        clearInterval(systemThemeCheckInterval);
-        systemThemeCheckInterval = null;
-      }
+      // Nothing to tear down: there is no polling any more.
     }
 
     function applyPlatformDetection(platform) {
@@ -14366,6 +14453,7 @@
         if (lang) currentLanguage = lang;
         applyAnimationPreference();
         applyI18n();
+        invalidateSearchIndex();
 
         setSwitch("General", "RunAtStartup");
         setSwitch("General", "RegisterUrlProtocol");
@@ -14374,7 +14462,6 @@
         setSwitch("General", "CrashAutoHandleEnabled");
         setSwitch("General", "CompatibilityMode");
         setSwitch("General", "AutoShowOverlay");
-        setSwitch("PPT", "AutoHandleInk");
         setSwitch("Overlay", "ShowStatusBar");
         setSwitch("Overlay", "StatusBarShowTime");
         setSwitch("Overlay", "StatusBarShowSeconds");
@@ -14419,7 +14506,7 @@
         initRange("Overlay", "ToolbarOpacity", 1.0, "", 2);
         initRange("Overlay", "SidePageOpacity", 1.0, "", 2);
         initRange("PPT", "PageTurnRateLimit", 2, "", 0);
-        requestAnimationFrame(updateAllRangeVisuals);
+        scheduleLayoutRefresh();
         setSwitch("Overlay", "SyncOpacity");
         setSwitch("Overlay", "ToolbarAutoHalfCollapse");
         handleSyncOpacityToggle();
@@ -14989,19 +15076,42 @@
       }
     }
 
-    function updateRangeVisuals(rangeEl, v) {
-      if (!rangeEl) return;
-      const min = parseFloat(rangeEl.min) || 0;
-      const max = parseFloat(rangeEl.max) || 100;
-      const ratio = (Number(v) - min) / (max - min || 1);
+    // getComputedStyle()/getBoundingClientRect() are layout reads. On every
+    // 'input' event of a slider they forced a synchronous reflow, so the
+    // static per-slider metrics are cached and only refreshed when the layout
+    // actually changed (rangeMetricsCache lives in the global block above).
+    function getRangeMetrics(rangeEl) {
+      const cached = rangeMetricsCache.get(rangeEl);
+      if (cached && cached.epoch === rangeMetricsEpoch) return cached;
       const styles = getComputedStyle(rangeEl);
       const rect = rangeEl.getBoundingClientRect();
       const borderLeft = parseFloat(styles.borderLeftWidth) || 0;
       const borderRight = parseFloat(styles.borderRightWidth) || 0;
       const boxWidth = rect && rect.width ? rect.width : (parseFloat(styles.width) || 0);
-      const track = Math.max(0, boxWidth - borderLeft - borderRight);
       const thumbSizeRaw = styles.getPropertyValue("--slider-thumb-size");
       const thumbSize = Math.max(0, parseFloat(thumbSizeRaw) || 16);
+      const metrics = {
+        epoch: rangeMetricsEpoch,
+        borderLeft: borderLeft,
+        borderRight: borderRight,
+        boxWidth: boxWidth,
+        thumbSize: thumbSize
+      };
+      rangeMetricsCache.set(rangeEl, metrics);
+      return metrics;
+    }
+
+    function updateRangeVisuals(rangeEl, v) {
+      if (!rangeEl) return;
+      const min = parseFloat(rangeEl.min) || 0;
+      const max = parseFloat(rangeEl.max) || 100;
+      const ratio = (Number(v) - min) / (max - min || 1);
+      const metrics = getRangeMetrics(rangeEl);
+      const borderLeft = metrics.borderLeft;
+      const borderRight = metrics.borderRight;
+      const boxWidth = metrics.boxWidth;
+      const track = Math.max(0, boxWidth - borderLeft - borderRight);
+      const thumbSize = metrics.thumbSize;
       let percent = ratio * 100;
       if (track > 0 && thumbSize > 0 && track > thumbSize) {
         const pos = ratio * (track - thumbSize) + thumbSize / 2;
@@ -15349,10 +15459,22 @@
       });
     }
 
-    window.addEventListener('resize', () => {
-      updateAllSelectSliders();
-      updateAllRangeVisuals();
-    });
+    // Every refresh below reads getComputedStyle()/getBoundingClientRect(), so
+    // running them per event forced one synchronous layout per slider and per
+    // select. Coalesce them into a single animation frame instead
+    // (layoutRefreshScheduled lives in the global block above).
+    function scheduleLayoutRefresh() {
+      if (layoutRefreshScheduled) return;
+      layoutRefreshScheduled = true;
+      requestAnimationFrame(() => {
+        layoutRefreshScheduled = false;
+        rangeMetricsEpoch++;
+        updateAllSelectSliders();
+        updateAllRangeVisuals();
+      });
+    }
+
+    window.addEventListener('resize', scheduleLayoutRefresh);
 
     function loadToolbarApps() {
       const fallback = () => {
@@ -17343,6 +17465,10 @@
       );
     }
 
+    // The lag shield is opt-in (PERFORMANCE_OVERLAY_AUTO lives in the global
+    // block above): it used to raise a full-screen "please wait" curtain on
+    // its own whenever a frame took longer than the threshold, which on a slow
+    // machine produced exactly the flicker we are fixing.
     const PERFORMANCE_OVERLAY_FRAME_THRESHOLD = 430;
     const PERFORMANCE_OVERLAY_MIN_VISIBLE = 800;
     const PERFORMANCE_OVERLAY_STABLE_HIDE = 360;
@@ -17423,7 +17549,7 @@
       }
     });
 
-    if ("PerformanceObserver" in window) {
+    if (PERFORMANCE_OVERLAY_AUTO && "PerformanceObserver" in window) {
       try {
         const observer = new PerformanceObserver((list) => {
           const entries = list.getEntries ? list.getEntries() : [];
@@ -17439,22 +17565,45 @@
       }
     }
 
-    window.requestAnimationFrame((timestamp) => {
-      performanceOverlayLastFrame = timestamp;
-      window.requestAnimationFrame(monitorPerformanceLag);
-    });
+    if (PERFORMANCE_OVERLAY_AUTO) {
+      window.requestAnimationFrame((timestamp) => {
+        performanceOverlayLastFrame = timestamp;
+        window.requestAnimationFrame(monitorPerformanceLag);
+      });
+    }
 
-    // Scroll blur effect
+    // Scroll fade + hover suppression
     const content = document.getElementById('content');
     const blurOverlay = document.querySelector('.content-blur-overlay');
 
     if (content && blurOverlay) {
+      let blurScrollScheduled = false;
+      let blurOverlayVisible = false;
+      let scrollIdleTimer = 0;
       content.addEventListener('scroll', () => {
-        if (content.scrollTop > 20) {
-          blurOverlay.classList.add('visible');
-        } else {
-          blurOverlay.classList.remove('visible');
-        }
+        // While the wheel is moving the rows slide under a still cursor and
+        // the :hover highlight would flash from row to row.  Suppress it
+        // until the scroll settles.
+        content.classList.add('is-scrolling');
+        clearTimeout(scrollIdleTimer);
+        scrollIdleTimer = setTimeout(() => {
+          content.classList.remove('is-scrolling');
+        }, 150);
+
+        if (blurScrollScheduled) return;
+        blurScrollScheduled = true;
+        requestAnimationFrame(() => {
+          blurScrollScheduled = false;
+          // Hysteresis: show above 20px, hide only below 8px, so the band
+          // cannot flap when the scroll position hovers around the threshold.
+          if (!blurOverlayVisible && content.scrollTop > 20) {
+            blurOverlayVisible = true;
+            blurOverlay.classList.add('visible');
+          } else if (blurOverlayVisible && content.scrollTop < 8) {
+            blurOverlayVisible = false;
+            blurOverlay.classList.remove('visible');
+          }
+        });
       });
     }
 
