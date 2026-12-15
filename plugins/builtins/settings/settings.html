@@ -613,8 +613,6 @@
        glass/blur surface so the compositor stays cheap and flicker-free. */
     :root[data-disable-animations="true"] .lock-overlay,
     :root[data-disable-animations="true"] .performance-overlay-card,
-    :root[data-disable-animations="true"] .storage-toast,
-    :root[data-disable-animations="true"] .storage-toast .toast-content,
     :root[data-disable-animations="true"] .toolbar-preview-bar,
     :root[data-disable-animations="true"] #status-bar,
     :root[data-disable-animations="true"] .about-main-logo::before,
@@ -1513,6 +1511,13 @@
       animation: sectionFadeIn 0.18s ease-out forwards;
     }
 
+    #section-storage.active {
+      opacity: 1;
+      transform: none;
+      animation: none;
+      transition: none;
+    }
+
     @keyframes sectionFadeIn {
       from {
         opacity: 0;
@@ -1631,7 +1636,7 @@
 
     /* While the wheel scrolls, the rows slide under a still cursor and the
        :hover highlight would flash from row to row. */
-    .is-scrolling .settings-item:hover {
+    .is-scrolling :is(.settings-item, .backup-item):hover {
       background-color: transparent;
     }
 
@@ -2178,6 +2183,24 @@
       animation: slideUpFadeIn 0.3s cubic-bezier(0.1, 0.9, 0.2, 1) forwards;
     }
 
+    #section-storage .pivot-content.active {
+      animation: none;
+    }
+
+    #section-storage .pivot-item,
+    #section-storage .settings-button {
+      transition: none;
+    }
+
+    #section-storage .pivot-item:active,
+    #section-storage .settings-button:active {
+      transform: none;
+    }
+
+    #section-storage .pivot-item.active::after {
+      animation: none;
+    }
+
     .storage-disk-overview {
       display: flex;
       flex-direction: column;
@@ -2207,16 +2230,15 @@
       background: var(--text-secondary);
       opacity: 0.4;
       border-radius: 5px;
-      transition: width 0.6s cubic-bezier(0.16, 1, 0.3, 1);
     }
 
     .storage-disk-bar-luminalium {
       position: absolute;
       top: 0;
+      left: 0;
       height: 100%;
       background: var(--accent-blue);
       border-radius: 5px;
-      transition: width 0.6s cubic-bezier(0.16, 1, 0.3, 1), left 0.6s cubic-bezier(0.16, 1, 0.3, 1);
     }
 
     .storage-disk-legend {
@@ -2241,9 +2263,27 @@
     }
 
     .storage-disk-summary {
+      min-block-size: 1.5em;
       font-size: 13px;
       color: var(--text-secondary);
       line-height: 1.5;
+    }
+
+    .storage-refresh-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-inline-start: 12px;
+    }
+
+    .storage-refresh-status {
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    #storage-refresh-button:disabled {
+      opacity: 0.6;
+      cursor: default;
     }
 
     .storage-breakdown-list {
@@ -2282,6 +2322,11 @@
 
     .storage-cleanup-btn {
       white-space: nowrap;
+    }
+
+    .storage-cleanup-btn:disabled {
+      opacity: 0.4;
+      cursor: default;
     }
 
     .storage-cleanup-btn.cleaning {
@@ -2391,11 +2436,10 @@
       align-items: center;
       padding: 16px 20px;
       border-bottom: 1px solid var(--divider);
-      transition: background 0.15s;
     }
 
     .backup-item:hover {
-      background: var(--item-hover);
+      background-color: var(--item-hover);
     }
 
     .backup-item:last-child {
@@ -2462,44 +2506,19 @@
 
     .storage-toast {
       position: fixed;
-      inset: 0;
-      background: rgba(0, 0, 0, 0.32);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
+      inset-inline-end: 24px;
+      inset-block-end: 24px;
+      max-inline-size: calc(100% - 48px);
       z-index: 9999;
-      opacity: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      transition: opacity 0.3s cubic-bezier(0.25, 1, 0.5, 1);
-      pointer-events: none;
-    }
-
-    .storage-toast.visible {
-      opacity: 1;
-    }
-
-    .storage-toast .toast-content {
-      position: relative;
-      color: #FFFFFF;
-      font-size: 16px;
+      color: var(--text-primary);
+      font-size: 14px;
       font-weight: 500;
-      text-align: center;
-      padding: 12px 28px;
-      border-radius: 14px;
-      background: rgba(30, 30, 30, 0.72);
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      border: 0.5px solid rgba(255, 255, 255, 0.12);
-      scale: 0.92;
-      opacity: 0;
-      transition: opacity 0.22s cubic-bezier(0.25, 1, 0.5, 1),
-                  scale 0.22s cubic-bezier(0.25, 1, 0.5, 1);
-    }
-
-    .storage-toast.visible .toast-content {
-      opacity: 1;
-      scale: 1;
+      overflow-wrap: anywhere;
+      padding: 12px 20px;
+      border-radius: 12px;
+      background: var(--bg-surface);
+      border: 1px solid var(--divider);
+      pointer-events: none;
     }
 
     .update-header {
@@ -5338,6 +5357,10 @@
       opacity: 1;
     }
 
+    .content:has(#section-storage.active) .content-blur-overlay {
+      display: none;
+    }
+
     /* Content wrapper for padding */
     .content-body {
       padding: 32px 48px;
@@ -6745,7 +6768,10 @@
                     <span class="item-label" data-i18n="storage.diskUsage.label">磁盘占用</span>
                     <span class="item-desc" data-i18n="storage.diskUsage.desc">查看 Luminalium 各目录的硬盘占用情况</span>
                   </div>
-                  <button class="settings-button" onclick="refreshStorageInfo(true)" data-i18n="storage.refresh">刷新</button>
+                  <div class="storage-refresh-controls">
+                    <span class="storage-refresh-status" id="storage-refresh-status" role="status"></span>
+                    <button class="settings-button" id="storage-refresh-button" onclick="refreshStorageInfo(true)" data-i18n="storage.refresh">刷新</button>
+                  </div>
                 </div>
                 <div id="storage-disk-overview" class="storage-disk-overview">
                   <div class="storage-disk-bar-container">
@@ -11995,14 +12021,15 @@
       contents.forEach(el => {
         el.classList.toggle('active', el.dataset.pivotContent === tabId);
       });
-      if (tabId === 'storage') {
-        refreshStorageInfo();
-      }
-      if (tabId === 'archive') {
-        loadProfiles();
-      }
-      if (tabId === 'backup') {
-        loadBackups();
+      loadActiveStorageTab();
+    }
+
+    function loadActiveStorageTab() {
+      const tab = document.querySelector('#section-storage.active .pivot-item.active');
+      switch (tab?.dataset.pivot) {
+        case 'storage': refreshStorageInfo(); break;
+        case 'archive': loadProfiles(); break;
+        case 'backup': loadBackups(); break;
       }
     }
 
@@ -12020,45 +12047,53 @@
         toast = document.createElement('div');
         toast.id = 'storage-toast';
         toast.className = 'storage-toast';
+        toast.setAttribute('role', 'status');
         document.body.appendChild(toast);
       }
-      toast.innerHTML = '<div class="toast-content">' + message + '</div>';
-      toast.classList.add('visible');
+      toast.textContent = message;
+      toast.hidden = false;
       clearTimeout(toast._timer);
       toast._timer = setTimeout(() => {
-        toast.classList.remove('visible');
+        toast.hidden = true;
+        toast.textContent = '';
       }, 1600);
     }
 
-    async function refreshStorageInfo(force) {
+    async function refreshStorageInfo(force = false) {
       if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_storage_info) return;
 
-      const refreshBtn = document.querySelector('#section-storage .settings-button[onclick="refreshStorageInfo(true)"]');
-      if (force && refreshBtn) {
-        refreshBtn.disabled = true;
-        refreshBtn.style.opacity = '0.6';
-      }
+      const refreshBtn = document.getElementById('storage-refresh-button');
+      if (refreshBtn.disabled && !force) return;
+      refreshBtn.disabled = true;
 
       try {
-        const info = await window.pywebview.api.get_storage_info(!!force);
-        _applyStorageInfo(info);
-        if (info.partial) {
-          showStorageToast(getText('storage.calculating') || '正在计算目录大小...');
+        const info = await window.pywebview.api.get_storage_info(force);
+        if (info?.partial) {
+          // A fast scan may have delivered its final numbers already.
+          if (refreshBtn.disabled) {
+            setStorageText('storage-refresh-status', getText('storage.calculating') || '正在计算目录大小...');
+          }
+          return;
         }
+        finishStorageRefresh(info);
       } catch (e) {
         console.error('Failed to refresh storage info:', e);
-      } finally {
-        if (refreshBtn) {
-          refreshBtn.disabled = false;
-          refreshBtn.style.opacity = '';
-        }
+        finishStorageRefresh();
       }
     }
 
-    window._onStorageFullInfo = function(info) {
+    function setStorageText(id, text) {
+      const el = document.getElementById(id);
+      if (el && el.textContent !== text) el.textContent = text;
+    }
+
+    function finishStorageRefresh(info) {
+      document.getElementById('storage-refresh-button').disabled = false;
+      setStorageText('storage-refresh-status', '');
       _applyStorageInfo(info);
-      showStorageToast(getText('storage.completed') || '目录大小计算完成');
-    };
+    }
+
+    window._onStorageFullInfo = finishStorageRefresh;
 
     function _applyStorageInfo(info) {
       if (!info || !info.disk) return;
@@ -12078,55 +12113,24 @@
       const usedBar = document.getElementById('storage-disk-bar-used');
       const luminaliumBar = document.getElementById('storage-disk-bar-luminalium');
       if (usedBar) usedBar.style.width = usedPercent + '%';
-      if (luminaliumBar) {
-        luminaliumBar.style.left = '0%';
-        luminaliumBar.style.width = luminaliumPercent + '%';
-      }
+      if (luminaliumBar) luminaliumBar.style.width = luminaliumPercent + '%';
 
-      const summaryEl = document.getElementById('storage-disk-summary');
-      if (summaryEl) {
-        const template = getText('storage.diskSummary') || '磁盘总容量 {total}，已使用 {used}，Luminalium 占用 {luminaliumSize}';
-        summaryEl.textContent = template
-          .replace('{total}', formatBytes(diskTotal))
-          .replace('{used}', formatBytes(diskUsed))
-          .replace('{luminaliumSize}', formatBytes(luminaliumTotal));
-      }
+      const template = getText('storage.diskSummary') || '磁盘总容量 {total}，已使用 {used}，Luminalium 占用 {luminaliumSize}';
+      const summary = template
+        .replace('{total}', formatBytes(diskTotal))
+        .replace('{used}', formatBytes(diskUsed))
+        .replace('{luminaliumSize}', formatBytes(luminaliumTotal));
+      setStorageText('storage-disk-summary', summary);
+      setStorageText('storage-local-size', formatBytes(localSize));
+      setStorageText('storage-updatebak-size', formatBytes(updateBakSize));
+      setStorageText('storage-appdir-size', formatBytes(appDirSize));
+      setStorageText('storage-updatecache-size', formatBytes(updateCacheSizeCalc));
 
-      const localSizeEl = document.getElementById('storage-local-size');
-      if (localSizeEl) localSizeEl.textContent = formatBytes(localSize);
+      const cleanupBakBtn = document.querySelector('#storage-cleanup-updatebak .storage-cleanup-btn');
+      if (cleanupBakBtn) cleanupBakBtn.disabled = !info.updateBak?.exists;
 
-      const updateBakSizeEl = document.getElementById('storage-updatebak-size');
-      if (updateBakSizeEl) updateBakSizeEl.textContent = formatBytes(updateBakSize);
-
-      const appDirSizeEl = document.getElementById('storage-appdir-size');
-      if (appDirSizeEl) appDirSizeEl.textContent = formatBytes(appDirSize);
-
-      const updateCacheSizeEl = document.getElementById('storage-updatecache-size');
-      if (updateCacheSizeEl) updateCacheSizeEl.textContent = formatBytes(updateCacheSizeCalc);
-
-      const cleanupBakItem = document.getElementById('storage-cleanup-updatebak');
-      if (cleanupBakItem) {
-        const btn = cleanupBakItem.querySelector('.storage-cleanup-btn');
-        if (btn && info.updateBak && !info.updateBak.exists) {
-          btn.disabled = true;
-          btn.style.opacity = '0.4';
-        } else if (btn) {
-          btn.disabled = false;
-          btn.style.opacity = '';
-        }
-      }
-
-      const cleanupCacheItem = document.getElementById('storage-cleanup-updatecache');
-      if (cleanupCacheItem) {
-        const btn = cleanupCacheItem.querySelector('.storage-cleanup-btn');
-        if (btn && info.updateCache && !info.updateCache.exists) {
-          btn.disabled = true;
-          btn.style.opacity = '0.4';
-        } else if (btn) {
-          btn.disabled = false;
-          btn.style.opacity = '';
-        }
-      }
+      const cleanupCacheBtn = document.querySelector('#storage-cleanup-updatecache .storage-cleanup-btn');
+      if (cleanupCacheBtn) cleanupCacheBtn.disabled = !info.updateCache?.exists;
 
       const updatedAtEl = document.getElementById('storage-updated-at');
       if (updatedAtEl && info.updatedAt) {
@@ -12145,6 +12149,14 @@
       } catch (e) {
         console.error('Failed to load profiles:', e);
       }
+    }
+
+    const storageListMarkup = new WeakMap();
+
+    function updateStorageList(listEl, html) {
+      if (storageListMarkup.get(listEl) === html) return;
+      listEl.innerHTML = html;
+      storageListMarkup.set(listEl, html);
     }
 
     function _renderProfiles(data) {
@@ -12193,7 +12205,7 @@
         html += '</div>';
       }
 
-      listEl.innerHTML = html;
+      updateStorageList(listEl, html);
     }
 
     function createProfileDialog() {
@@ -12333,7 +12345,7 @@
 
       const backups = data.backups || [];
       if (backups.length === 0) {
-        listEl.innerHTML = '<div class="backup-empty"><span>' + (getText('backup.empty') || '暂无备份') + '</span></div>';
+        updateStorageList(listEl, '<div class="backup-empty"><span data-i18n="backup.empty">' + (getText('backup.empty') || '暂无备份') + '</span></div>');
         return;
       }
 
@@ -12367,7 +12379,7 @@
         html += '</div>';
         html += '</div>';
       }
-      listEl.innerHTML = html;
+      updateStorageList(listEl, html);
     }
 
     async function _getProfileOptions() {
@@ -13671,7 +13683,7 @@
             stopTaskbarPreviewPolling();
           }
           if (key === "storage") {
-            setTimeout(refreshStorageInfo, 100);
+            loadActiveStorageTab();
           }
           if (title) {
             const textKey = "section." + key;
@@ -13799,6 +13811,7 @@
     const onPywebviewReady = () => {
       if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_settings) return;
 
+      loadActiveStorageTab();
       requestSystemFonts();
       loadSelfPenSettings();
 

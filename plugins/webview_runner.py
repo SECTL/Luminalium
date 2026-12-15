@@ -810,6 +810,8 @@ class Api(QObject):
         self._logs_window = None
         self._logs_api = None
         self._storage_cache = None
+        self._storage_loading = False
+        self._storage_refresh_after_cleanup = False
         self._dir_sizes_cache = {}
         self._dir_sizes_cache_path = None
         self.storage_info_ready.connect(self._on_storage_info_ready)
@@ -827,12 +829,23 @@ class Api(QObject):
                 pass
         self._icon_cache[path] = icon_data
 
+    @Slot(dict)
     def _on_storage_info_ready(self, full):
-        self._storage_cache = full
+        self._storage_loading = False
+        if QCoreApplication.closingDown():
+            return
+        if self._storage_refresh_after_cleanup:
+            # The previous scan may still include the files just removed.
+            self._storage_refresh_after_cleanup = False
+            if self.get_storage_info(True).get("partial"):
+                return
+            full = {}
+        if full:
+            self._storage_cache = full
         if self._window:
             page = self._window.page()
             if page:
-                page.runJavaScript(f"window._onStorageFullInfo({json.dumps(full)})")
+                page.runJavaScript(f"window._onStorageFullInfo?.({json.dumps(full)})")
 
     def _ensure_cache_dir(self):
         profiles_dir = self._get_profiles_dir()
@@ -2841,9 +2854,25 @@ ctypes.windll.user32.SendMessageW(hwnd, 0x0010, 0, 0)
 
     @Slot(bool, result="QVariant")
     def get_storage_info(self, force=False):
-        import time
+        import threading
+
+        if self._storage_loading:
+            return {"partial": True}
         if not force and self._storage_cache is not None:
             return self._storage_cache
+
+        self._storage_loading = True
+        try:
+            worker = threading.Thread(target=self._collect_storage_info, args=(force,), daemon=True)
+            worker.start()
+        except RuntimeError as e:
+            self._storage_loading = False
+            print(f"Could not start storage scan: {e}")
+            return self._storage_cache or {}
+        return {"partial": True}
+
+    def _collect_storage_info(self, force):
+        import time
 
         try:
             local_app_data = os.getenv("LOCALAPPDATA", os.path.expanduser("~"))
@@ -2868,83 +2897,46 @@ ctypes.windll.user32.SendMessageW(hwnd, 0x0010, 0, 0)
 
             skip = {"node_modules", ".git", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".idea", "target", "build", "dist", ".update_bak"}
 
-            partial = {
+            local_size = self._get_dir_size(local_luminalium_path, skip_dirs=skip)
+            bak_size = self._get_dir_size(update_bak_path)
+            app_size = cached_app_size
+            if app_size is None:
+                app_size = self._get_dir_size(app_dir, skip_dirs=skip)
+            cache_size = self._get_dir_size(update_cache_path)
+
+            full = {
                 "localLuminalium": {
                     "path": local_luminalium_path,
-                    "size": 0,
+                    "size": local_size,
                     "exists": os.path.exists(local_luminalium_path),
                 },
                 "updateBak": {
                     "path": update_bak_path,
-                    "size": 0,
+                    "size": bak_size,
                     "exists": os.path.exists(update_bak_path),
                 },
                 "appDir": {
                     "path": app_dir,
-                    "size": cached_app_size or 0,
+                    "size": app_size,
                 },
                 "updateCache": {
                     "path": update_cache_path,
-                    "size": 0,
+                    "size": cache_size,
                     "exists": os.path.exists(update_cache_path),
                 },
                 "disk": disk_info,
-                "partial": True,
+                "partial": False,
                 "updatedAt": time.time(),
             }
 
-            def _worker():
-                try:
-                    local_size = Api._get_dir_size(local_luminalium_path, skip_dirs=skip)
-                    bak_size = Api._get_dir_size(update_bak_path)
-                    app_size = cached_app_size
-                    if app_size is None:
-                        app_size = Api._get_dir_size(app_dir, skip_dirs=skip) or 0
-                    cache_size = Api._get_dir_size(update_cache_path)
-
-                    full = {
-                        "localLuminalium": {
-                            "path": local_luminalium_path,
-                            "size": local_size,
-                            "exists": os.path.exists(local_luminalium_path),
-                        },
-                        "updateBak": {
-                            "path": update_bak_path,
-                            "size": bak_size,
-                            "exists": os.path.exists(update_bak_path),
-                        },
-                        "appDir": {
-                            "path": app_dir,
-                            "size": app_size or 0,
-                        },
-                        "updateCache": {
-                            "path": update_cache_path,
-                            "size": cache_size,
-                            "exists": os.path.exists(update_cache_path),
-                        },
-                        "disk": disk_info,
-                        "partial": False,
-                        "updatedAt": time.time(),
-                    }
-
-                    # Persistently cache app_dir size
-                    if cached_app_size is None and app_size:
-                        self._dir_sizes_cache[cache_key] = app_size
-                        self._save_dir_sizes_cache(self._dir_sizes_cache)
-
-                    # Emit signal — automatically delivered to main thread via Qt queued connection
-                    self.storage_info_ready.emit(full)
-                except Exception as e:
-                    print(f"Background storage info error: {e}")
-
-            import threading
-            t = threading.Thread(target=_worker, daemon=True)
-            t.start()
-
-            return partial
+            if cached_app_size is None and app_size:
+                self._dir_sizes_cache[cache_key] = app_size
+                self._save_dir_sizes_cache(self._dir_sizes_cache)
         except Exception as e:
-            print(f"Storage info error: {e}")
-            return self._storage_cache if self._storage_cache else {}
+            print(f"Background storage info error: {e}")
+            full = {}
+
+        self.storage_info_ready.emit(full)
 
     @Slot(str, result="QVariant")
     def clean_directory(self, target):
@@ -2974,6 +2966,7 @@ ctypes.windll.user32.SendMessageW(hwnd, 0x0010, 0, 0)
             freed = size_before - size_after
 
             self._storage_cache = None
+            self._storage_refresh_after_cleanup = self._storage_loading
             return {"success": True, "freed": freed}
         except Exception as e:
             return {"success": False, "error": str(e)}
