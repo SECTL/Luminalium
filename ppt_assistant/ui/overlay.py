@@ -328,18 +328,6 @@ class OverlayBridge(QObject):
         except Exception as e:
             print(f"mediaNext error: {e}")
 
-    @Slot(str)
-    def inkPromptResult(self, result):
-        # Defer emission to allow the WebChannel return handshake to complete
-        QTimer.singleShot(0, lambda: self._emit_ink_prompt_result(result))
-
-    def _emit_ink_prompt_result(self, result):
-        # Convert string result to boolean
-        if result == "true":
-            self._overlay.ink_prompt_result.emit(True)
-        else:
-            self._overlay.ink_prompt_result.emit(False)
-
     @Slot()
     def toggleSpotlight(self):
         self._overlay.execute_plugin("聚光灯")
@@ -519,172 +507,6 @@ class OverlayBridge(QObject):
             pass
 
 
-class InkPromptWindow(QWidget):
-    """Independent QFluentWidgets-based dialog for ink annotation prompt.
-
-    This window is intentionally created **without** a Qt parent (top-level)
-    to avoid QWidget overlay corruption on QWebEngineView-based overlays.
-    The ``parent`` parameter is only used as a reference for positioning
-    the dialog on the toolbar window.
-    """
-    result = Signal(bool)  # True (keep) or False (discard)
-
-    def __init__(self, texts, parent=None):
-        # Keep a reference for geometry centering (not a Qt parent)
-        self._toolbar_window = parent
-        super().__init__(None)
-        self.setWindowFlags(
-            Qt.FramelessWindowHint
-            | Qt.Window
-            | Qt.WindowStaysOnTopHint
-            | Qt.NoDropShadowWindowHint
-        )
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_ShowWithoutActivating, False)
-
-        # Cover the same screen as the PPT toolbar/overlay window so the dialog
-        # appears centered on that display instead of always using the primary screen.
-        target_geometry = self._resolve_target_screen_geometry()
-        if target_geometry is not None and not target_geometry.isEmpty():
-            self.setGeometry(target_geometry)
-        else:
-            screen = QGuiApplication.primaryScreen()
-            if screen:
-                self.setGeometry(screen.geometry())
-
-        if sys.platform == "win32":
-            from ppt_assistant.core.platform_integration import remove_window_border
-            remove_window_border(self.winId())
-
-        # Semi-transparent black background
-        self.bg_color = QColor(0, 0, 0, 140)
-
-        # Create the dialog
-        self._result_emitted = False
-        self._dialog = self._create_dialog(texts)
-
-    def _resolve_target_screen_geometry(self):
-        tw = self._toolbar_window
-        try:
-            if tw is not None:
-                if hasattr(tw, "screen") and callable(tw.screen):
-                    screen = tw.screen()
-                    if screen is not None:
-                        return screen.geometry()
-
-                frame_geometry = tw.frameGeometry()
-                if not frame_geometry.isEmpty():
-                    screen = QGuiApplication.screenAt(frame_geometry.center())
-                    if screen is not None:
-                        return screen.geometry()
-                    return frame_geometry
-        except Exception:
-            pass
-        return None
-
-    def _create_dialog(self, texts):
-        """Create a dialog with two buttons using qfluentwidgets MessageBox."""
-        from qfluentwidgets import MessageBox
-
-        dialog = MessageBox(texts["title"], texts["text"], self)
-
-        dialog.yesButton.setText(texts.get("keep", "保留"))
-        dialog.cancelButton.setText(texts.get("discard", "不保留"))
-
-        dialog.yesButton.clicked.connect(lambda: self._on_result(True))
-        dialog.cancelButton.clicked.connect(lambda: self._on_result(False))
-        # Handle ESC / reject (reject() does not trigger cancelButton.clicked)
-        dialog.rejected.connect(lambda: self._on_result(False))
-
-        return dialog
-
-    def paintEvent(self, event):
-        from PySide6.QtGui import QPainter
-
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), self.bg_color)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._play_error_sound()
-        if self._dialog:
-            self._dialog.show()
-            self._dialog.raise_()
-            self._dialog.activateWindow()
-            self._center_dialog()
-        self.update()
-
-    def _center_dialog(self):
-        target_rect = None
-        tw = self._toolbar_window
-        try:
-            if tw is not None and tw.isVisible():
-                target_rect = tw.frameGeometry()
-        except Exception:
-            target_rect = None
-        if target_rect is None or target_rect.isEmpty():
-            target_rect = self.frameGeometry()
-
-        global_x = target_rect.x() + (target_rect.width() - self._dialog.width()) // 2
-        global_y = target_rect.y() + (target_rect.height() - self._dialog.height()) // 2
-
-        if self._dialog.isWindow():
-            self._dialog.move(global_x, global_y)
-        else:
-            local_x = (self.width() - self._dialog.width()) // 2
-            local_y = (self.height() - self._dialog.height()) // 2
-            self._dialog.move(local_x, local_y)
-
-    def _play_error_sound(self):
-        """Play Windows error sound using Windows API."""
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            # Load winmm.dll
-            winmm = ctypes.WinDLL('winmm.dll')
-
-            # Define PlaySound function signature
-            SND_FILENAME = 0x00020000  # Name is a file name
-            SND_ASYNC = 0x0001  # Play asynchronously
-            SND_NODEFAULT = 0x0002  # Do not use default sound
-
-            # Play the ink prompt notification sound (bundled asset)
-            sound_path = os.path.join(
-                os.path.dirname(os.path.abspath(__file__)),
-                "..", "assets", "ink_prompt_notify.wav",
-            )
-            result = winmm.PlaySoundW(sound_path, 0, SND_FILENAME | SND_ASYNC | SND_NODEFAULT)
-
-            if result == 0:
-                print(f"[InkPrompt] Failed to play sound: {sound_path}", flush=True)
-        except Exception as e:
-            print(f"[InkPrompt] Error playing sound: {e}", flush=True)
-
-    def _on_result(self, result):
-        if getattr(self, '_result_emitted', False):
-            return
-        self._result_emitted = True
-        self.result.emit(result)
-        # Close the dialog first, then close the parent window
-        if hasattr(self, '_dialog') and self._dialog:
-            try:
-                self._dialog.close()
-                self._dialog.deleteLater()
-            except Exception:
-                pass
-            self._dialog = None
-        QTimer.singleShot(0, self._do_close)
-
-    def _do_close(self):
-        """Deferred close to let the result signal propagate first."""
-        try:
-            self.close()
-            self.deleteLater()
-        except Exception:
-            pass
-
-
 class LastSlideExitPromptWindow(QWidget):
     """Top-level confirmation dialog centered on the active overlay geometry."""
 
@@ -813,7 +635,6 @@ class WaylandFallbackOverlayWindow(QWidget):
     request_pen_color = Signal(int, int, int)
     request_thumbnail = Signal(int)
     start_background_caching = Signal(int)
-    ink_prompt_result = Signal(bool)
     thumbnail_ready = Signal(int, str)
 
     def __init__(self):
@@ -887,12 +708,6 @@ class WaylandFallbackOverlayWindow(QWidget):
     def reset_pen_color_ui(self):
         pass
 
-    def show_ink_prompt(self):
-        self.ink_prompt_result.emit(False)
-
-    def dismiss_ink_prompt(self):
-        pass
-
     def execute_plugin(self, name):
         pass
 
@@ -949,16 +764,6 @@ class WaylandFallbackOverlayWindow(QWidget):
 
     def update_geometry(self, rect, screen):
         pass
-
-
-# Custom event type for thread-safe ink prompt marshalling.
-# QCoreApplication.postEvent is the most reliable cross-thread mechanism
-# in Qt – the event is ALWAYS delivered on the receiver's thread.
-_INK_PROMP_EVENT_TYPE = QEvent.Type(QEvent.registerEventType())
-
-class _InkPromptEvent(QEvent):
-    def __init__(self):
-        super().__init__(_INK_PROMP_EVENT_TYPE)
 
 
 class StrokeBgWindow(QWidget):
@@ -1031,7 +836,6 @@ class OverlayWindow(QWebEngineView):
     request_pen_color = Signal(int, int, int)
     request_thumbnail = Signal(int)
     start_background_caching = Signal(int)  # total_pages
-    ink_prompt_result = Signal(bool)
     thumbnail_ready = Signal(int, str)
 
     def __init__(self):
@@ -1060,6 +864,14 @@ class OverlayWindow(QWebEngineView):
         self._background_thumbnail_timer = None
         self._pending_thumbnails = []
         self._cached_thumbnails = set()
+        self._thumbnails_suspended = False
+
+        # Prewarm state: the overlay page and its plugins are loaded ahead of
+        # the first slideshow so the toolbar opens instantly.
+        self._prewarmed = False
+        self._prewarm_started_at = 0.0
+        self._pending_show = False
+        self._show_requested_at = 0.0
         self._zorder_timer = None
         self._topmost_applied_once = False
         self._config_debounce_timer = QTimer(self)
@@ -1302,6 +1114,44 @@ class OverlayWindow(QWebEngineView):
         except Exception as e:
             print(f"[Overlay] Failed to inject theme scripts: {e}", file=sys.stderr)
 
+    def prewarm(self):
+        """Load the overlay page and its plugins ahead of the first show.
+
+        The window stays hidden while this runs, so the first slideshow
+        opens the toolbar instantly instead of waiting for WebEngine to
+        start up and for the page to load.
+        """
+        if self._prewarmed:
+            return
+        self._prewarmed = True
+        started = time.monotonic()
+        print("[Overlay] prewarm started", flush=True)
+        try:
+            self._ensure_runtime_initialized()
+        except Exception as e:
+            self._prewarmed = False
+            print(f"[Overlay] prewarm failed: {e}", file=sys.stderr)
+            return
+        self._prewarm_started_at = started
+
+    def stop_background_thumbnails(self):
+        """Stop the background thumbnail queue.
+
+        Exporting a slide thumbnail is a COM call into the presentation
+        app; when the user leaves the slideshow that work must not
+        compete with the exit.
+        """
+        self._thumbnails_suspended = True
+        try:
+            self._pending_thumbnails = []
+        except Exception:
+            pass
+        if self._background_thumbnail_timer is not None:
+            try:
+                self._background_thumbnail_timer.stop()
+            except Exception:
+                pass
+
     def _ensure_runtime_initialized(self):
         if self._runtime_initialized:
             return
@@ -1428,6 +1278,8 @@ class OverlayWindow(QWebEngineView):
         if self._page_ready:
             self._ensure_post_load_initialized()
             self._flush_pending_scripts()
+            if self._pending_show:
+                self._show_overlay_now()
 
     def _ensure_post_load_initialized(self):
         if self._post_load_initialized:
@@ -1439,6 +1291,13 @@ class OverlayWindow(QWebEngineView):
         self._refresh_status_services()
         self.apply_initial_state()
         print("[Overlay] Post-load services ready.", flush=True)
+        if self._prewarm_started_at:
+            print(
+                "[Timing] overlay_prewarm_ready %dms"
+                % int((time.monotonic() - self._prewarm_started_at) * 1000),
+                flush=True,
+            )
+            self._prewarm_started_at = 0.0
 
     def _consume_overlay_guide_flag(self):
         local_app_data = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
@@ -1458,8 +1317,11 @@ class OverlayWindow(QWebEngineView):
         self.reset_tool_state_ui()
         self.update_theme()
         self._do_update_config()
-        self._apply_zorder_timer()
-        self._consume_overlay_guide_flag()
+        # The guide flag belongs to a visible toolbar, so a background
+        # prewarm must not consume it - the flag would be lost before the
+        # user ever sees the overlay.
+        if self.isVisible() or self._active_on_slideshow:
+            self._consume_overlay_guide_flag()
 
     def _ensure_topmost(self):
         if sys.platform.startswith("linux"):
@@ -1542,6 +1404,13 @@ class OverlayWindow(QWebEngineView):
                 self._topmost_applied_once = True
         except Exception as e:
             print(f"[Overlay] Error in _ensure_topmost: {e}")
+
+    def _stop_zorder_timer(self):
+        try:
+            if self._zorder_timer is not None:
+                self._zorder_timer.stop()
+        except Exception:
+            pass
 
     def _apply_zorder_timer(self):
         interval = cfg.zOrderCheckInterval.value
@@ -1690,6 +1559,8 @@ class OverlayWindow(QWebEngineView):
 
     def on_start_background_caching(self, total_pages):
         """Start background caching of thumbnails"""
+        if getattr(self, "_thumbnails_suspended", False):
+            return
         try:
             self._total_pages = max(1, int(total_pages))
         except Exception:
@@ -2142,62 +2013,7 @@ class OverlayWindow(QWebEngineView):
         except RuntimeError:
             pass
 
-    def show_ink_prompt(self):
-        # Post a custom event to self.  QCoreApplication.postEvent is
-        # thread-safe and the event is ALWAYS delivered on the receiver's
-        # thread (the GUI thread).  This is more reliable than signals
-        # with QueuedConnection for ensuring QWidget creation happens on
-        # the correct thread.
-        print(f"[Overlay] show_ink_prompt called, posting _InkPromptEvent", flush=True)
-        QCoreApplication.postEvent(self, _InkPromptEvent())
-
-    def customEvent(self, event):
-        if event.type() == _INK_PROMP_EVENT_TYPE:
-            self._do_show_ink_prompt()
-            event.accept()
-        else:
-            super().customEvent(event)
-
-    def _do_show_ink_prompt(self):
-        """Actual ink prompt creation - always runs on the GUI thread via customEvent."""
-        print(f"[Overlay] _do_show_ink_prompt called on GUI thread", flush=True)
-        try:
-            texts = self._get_ink_prompt_texts()
-            
-            # Create as a top-level window (no parent) to avoid corrupting the overlay's
-            # DWM layered-window alpha compositing when this dialog is later closed.
-            self._ink_prompt_window = InkPromptWindow(texts, parent=self)
-            self._ink_prompt_window.result.connect(self._on_ink_prompt_window_result)
-            self._ink_prompt_window.show()
-        except Exception as e:
-            print(f"[Overlay] _do_show_ink_prompt failed: {e}", flush=True)
-            self._ink_prompt_window = None
-            self.ink_prompt_result.emit(False)
-        
-    def _on_ink_prompt_window_result(self, result):
-        print(f"[Overlay] InkPromptWindow result: {result}", flush=True)
-        # Clean up the reference; the window will close itself via _on_result -> _do_close
-        self._ink_prompt_window = None
-        # Emit the result through the ink_prompt_result signal
-        # result is True (keep) or False (discard)
-        self.ink_prompt_result.emit(result)
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(50, self._restore_transparency_after_ink_prompt)
-
-    def dismiss_ink_prompt(self):
-        """Dismiss the ink prompt dialog if it is currently shown.
-        
-        Called when the slideshow ends while the ink prompt is still pending.
-        """
-        print(f"[Overlay] dismiss_ink_prompt called", flush=True)
-        if self._ink_prompt_window is not None:
-            try:
-                self._ink_prompt_window.close()
-            except Exception:
-                pass
-            self._ink_prompt_window = None
-
-    def _restore_transparency_after_ink_prompt(self):
+    def _restore_transparency_after_dialog(self):
         """Restore overlay window transparency attributes after ink prompt dialog closes.
 
         On Windows, DWM may reset the alpha channel of the overlay's layered window
@@ -2250,14 +2066,6 @@ class OverlayWindow(QWebEngineView):
         except Exception as e:
             print(f"[Overlay] Error restoring transparency: {e}", flush=True)
 
-    def _get_ink_prompt_texts(self):
-        return {
-            "title": "是否保留墨迹注释？",
-            "text": "检测到放映期间添加了墨迹注释，是否保留到幻灯片中？",
-            "keep": "保留",
-            "discard": "不保留",
-        }
-
     def show_last_slide_exit_prompt(self):
         print("[Overlay] show_last_slide_exit_prompt called", flush=True)
         if self._last_slide_exit_prompt_window is not None:
@@ -2285,7 +2093,7 @@ class OverlayWindow(QWebEngineView):
         self._last_slide_exit_prompt_window = None
         if should_exit:
             self.request_end.emit()
-        QTimer.singleShot(50, self._restore_transparency_after_ink_prompt)
+        QTimer.singleShot(50, self._restore_transparency_after_dialog)
 
     def _get_last_slide_exit_prompt_texts(self):
         return {
@@ -2702,6 +2510,13 @@ class OverlayWindow(QWebEngineView):
     def showEvent(self, event):
         self._ensure_runtime_initialized()
         print(f"[Overlay] showEvent called, window visible: {self.isVisible()}")
+        if self._show_requested_at:
+            print(
+                "[Timing] slideshow_start -> overlay_visible %dms"
+                % int((time.monotonic() - self._show_requested_at) * 1000),
+                flush=True,
+            )
+            self._show_requested_at = 0.0
         super().showEvent(event)
         if self._wayland_compatible_mode:
             self.page().setBackgroundColor(QColor("#101010"))
@@ -2713,13 +2528,16 @@ class OverlayWindow(QWebEngineView):
             self.update_config()
         self._start_memory_timer()
         self._refresh_status_services()
+        self._apply_zorder_timer()
         self._consume_overlay_guide_flag()
         print(f"[Overlay] After showEvent, window visible: {self.isVisible()}")
         self._run_javascript("if (window.syncInkCanvasMode) syncInkCanvasMode();")
 
     def hideEvent(self, event):
         self._stop_memory_timer()
+        self._stop_zorder_timer()
         self._refresh_status_services()
+        self.stop_background_thumbnails()
         # Final cleanup on hide
         try:
             page = self.page()
@@ -2816,9 +2634,22 @@ class OverlayWindow(QWebEngineView):
                 except Exception:
                     pass
                 self._ensure_runtime_initialized()
+                self._thumbnails_suspended = False
+                if not self._show_requested_at:
+                    self._show_requested_at = time.monotonic()
                 if not previous or not self.isVisible():
-                    print(f"[Overlay] Calling show(), isVisible before: {self.isVisible()}")
-                    self.show()
+                    if self._page_ready:
+                        print(
+                            f"[Overlay] Calling show(), isVisible before: {self.isVisible()}"
+                        )
+                        self.show()
+                    else:
+                        self._pending_show = True
+                        print(
+                            "[Overlay] page not ready yet, deferring show()",
+                            flush=True,
+                        )
+                        QTimer.singleShot(2500, self._show_overlay_if_still_pending)
                 if not self._wayland_compatible_mode:
                     self.setAttribute(Qt.WA_TranslucentBackground)
                     self.setAttribute(Qt.WA_NoSystemBackground)
@@ -2851,7 +2682,25 @@ class OverlayWindow(QWebEngineView):
             except Exception as e:
                 print(f"[Overlay] Error in set_active_on_slideshow(False): {e}")
 
+    def _show_overlay_if_still_pending(self):
+        if not self._pending_show:
+            return
+        print("[Overlay] deferred show() timed out, showing anyway", flush=True)
+        self._show_overlay_now()
+
+    def _show_overlay_now(self):
+        self._pending_show = False
+        print(f"[Overlay] Calling show(), isVisible before: {self.isVisible()}")
+        self.show()
+        try:
+            self.raise_()
+            self._ensure_topmost()
+        except Exception:
+            pass
+        self._refresh_status_services()
+
     def on_slideshow_start_cleanup(self):
+        self._thumbnails_suspended = False
         self._run_javascript("if (window.clearAllInkState) clearAllInkState();")
         self.reset_pen_color_ui()
         self.reset_tool_state_ui("select")

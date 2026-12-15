@@ -6886,14 +6886,6 @@
                 </select>
               </div>
             </div>
-            <div class="settings-item" onclick="toggleSwitch('PPT', 'AutoHandleInk')">
-              <div class="item-info">
-                <span class="item-label" data-i18n="interaction.autoHandleInk.label">自动处理墨迹</span>
-                <span class="item-desc" data-i18n="interaction.autoHandleInk.desc">结束放映时自动处理 PowerPoint
-                  的"是否保留墨迹"提示，减少手动确认</span>
-              </div>
-              <div class="switch" id="sw-PPT-AutoHandleInk"></div>
-            </div>
             <div class="settings-item" onclick="toggleSwitch('General', 'UseNativeTitleBar')">
               <div class="item-info">
                 <span class="item-label" data-i18n="general.useNativeTitleBar.label">使用原生窗口标题栏</span>
@@ -13787,7 +13779,7 @@
 
     let settings = window.initialSettings || {
       General: { RunAtStartup: false, AutoShowOverlay: true, DisableAnimations: false, CompatibilityMode: false, Language: "zh-CN" },
-      PPT: { AutoHandleInk: true, PenMode: "com" },
+      PPT: { PenMode: "com" },
       Overlay: { ShowStatusBar: true, ClearMode: "slide" },
       Toolbar: { ShowClear: true, ShowToolbarText: true, ShowToolbarTooltip: true },
       Window: { TimerFullscreenBehavior: "fullscreen" },
@@ -14453,7 +14445,6 @@
         setSwitch("General", "CrashAutoHandleEnabled");
         setSwitch("General", "CompatibilityMode");
         setSwitch("General", "AutoShowOverlay");
-        setSwitch("PPT", "AutoHandleInk");
         setSwitch("Overlay", "ShowStatusBar");
         setSwitch("Overlay", "StatusBarShowTime");
         setSwitch("Overlay", "StatusBarShowSeconds");
