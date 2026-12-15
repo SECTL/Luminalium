@@ -1535,6 +1535,13 @@ ctypes.windll.user32.SendMessageW(hwnd, 0x0010, 0, 0)
                         data = {}
             if category not in data:
                 data[category] = {}
+            # Skip the disk write when the value did not change: rewriting the
+            # whole settings file on every interaction caused needless stalls
+            # on the GUI thread.
+            existing = data[category].get(key)
+            if existing == value and type(existing) is type(value):
+                self.settings = data
+                return
             data[category][key] = value
             os.makedirs(os.path.dirname(active_path), exist_ok=True)
             with open(active_path, "w", encoding="utf-8") as f:
@@ -4118,6 +4125,8 @@ class MainWindow(QWebEngineView):
         self.page().scripts().insert(preview_script)
         if self._custom_border:
             self._inject_custom_border()
+        if self._frameless:
+            self._install_title_bar_script()
         self.loadStarted.connect(self._on_load_started)
         self.loadFinished.connect(self._on_load_finished)
         _url_str = str(url).strip()
@@ -4143,8 +4152,6 @@ class MainWindow(QWebEngineView):
             lambda *_: (
                 self._apply_page_background(),
                 self._apply_backdrop(),
-                QTimer.singleShot(300, self._force_refresh),
-                self._inject_title_bar_html() if self._frameless else None,
                 self._inject_title_bar_js() if self._frameless else None,
                 self._push_maximized_state() if self._frameless else None,
             )
@@ -4186,16 +4193,6 @@ class MainWindow(QWebEngineView):
                     page.clearMemoryCaches()
                 except Exception:
                     pass
-                profile = page.profile()
-                if profile is not None:
-                    try:
-                        profile.clearHttpCache()
-                        profile.clearAllVisitedLinks()
-                    except Exception:
-                        pass
-
-            if sys.platform == "win32":
-                pass
         except Exception:
             pass
 
@@ -4212,7 +4209,6 @@ class MainWindow(QWebEngineView):
 
     def _on_load_finished(self, _ok):
         self._render_crash_count = 0
-        QTimer.singleShot(500, self._on_memory_tick)
 
     def _on_render_process_terminated(self, status, exit_code):
         status_name = ""
@@ -4496,9 +4492,8 @@ body {
         script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
         self.page().scripts().insert(script)
 
-    def _inject_title_bar_html(self):
-        if not self._frameless:
-            return
+    def _title_bar_html(self):
+        """Return the markup of the custom title bar."""
         log_button_html = ""
         if getattr(self, '_window_tag', '') == 'settings':
             log_button_html = (
@@ -4535,18 +4530,42 @@ body {
             '</div>'
             '</div>'
         )
-        js = (
-            "(function(){"
-            "var tb=document.getElementById('title-bar');"
-            "if(!tb){"
-            "var d=document.createElement('div');"
-            "d.innerHTML=" + json.dumps(title_bar_html) + ";"
-            "var el=d.firstChild;"
-            "document.body.insertBefore(el,document.body.firstChild);"
-            "}"
-            "})()"
-        )
-        self.page().runJavaScript(js)
+        return title_bar_html
+
+    def _install_title_bar_script(self):
+        """Inject the custom title bar before the first paint.
+
+        The bar used to be inserted from loadFinished, i.e. after the page had
+        already been painted, which made the whole window jump once it showed
+        up. Installing it as a document-creation script removes that shift.
+        """
+        try:
+            script = QWebEngineScript()
+            script.setSourceCode(
+                "(function(){"
+                "function inject(){"
+                "try{"
+                "if(!document.body)return false;"
+                "if(document.getElementById('title-bar'))return true;"
+                "var d=document.createElement('div');"
+                "d.innerHTML=" + json.dumps(self._title_bar_html()) + ";"
+                "var el=d.firstChild;"
+                "if(el)document.body.insertBefore(el,document.body.firstChild);"
+                "return true;"
+                "}catch(e){return false;}"
+                "}"
+                "if(!inject()){"
+                "document.addEventListener('DOMContentLoaded',inject,{once:true});"
+                "}"
+                "})();"
+            )
+            script.setInjectionPoint(
+                QWebEngineScript.InjectionPoint.DocumentCreation
+            )
+            script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            self.page().scripts().insert(script)
+        except Exception as e:
+            print(f"[WV] Failed to install the title bar script: {e}", file=sys.stderr)
 
     def _inject_title_bar_js(self):
         if not self._frameless:
@@ -4939,18 +4958,25 @@ body {
 
     def _apply_backdrop(self):
         self._apply_page_background()
-        apply_win11_aesthetics(
-            self,
-            self._theme_mode,
-            getattr(self.api, "settings", {}),
+        is_dark = self._effective_is_dark()
+        # Re-applying the DWM attributes and re-sending the window icon forced
+        # a full recomposition of the frame, which showed up as a flash. It ran
+        # on every show, every page load and every theme change, so it is now
+        # only done when something actually changed.
+        signature = (
+            bool(is_dark),
+            str(self._theme_mode),
             getattr(self, "_window_tag", ""),
-            is_dark=self._effective_is_dark(),
         )
-        self.update()
-
-    def _force_refresh(self):
-        if self._mini_mode:
-            return
+        if signature != getattr(self, "_backdrop_signature", None):
+            apply_win11_aesthetics(
+                self,
+                self._theme_mode,
+                getattr(self.api, "settings", {}),
+                getattr(self, "_window_tag", ""),
+                is_dark=is_dark,
+            )
+            self._backdrop_signature = signature
         self.update()
 
     def update_theme_mode(self, theme_mode):
@@ -5094,6 +5120,28 @@ body {
         super().closeEvent(event)
 
 
+_WINDOW_ICON_CACHE = {"path": None, "small": 0, "big": 0}
+
+
+def _load_window_icons(icon_path):
+    """Load the window icons once and reuse the handles.
+
+    Reloading the icon file on every call was both wasteful and a source of
+    window repaints.
+    """
+    if _WINDOW_ICON_CACHE.get("path") == icon_path:
+        return _WINDOW_ICON_CACHE.get("small"), _WINDOW_ICON_CACHE.get("big")
+    user32 = ctypes.windll.user32
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x00000010
+    hicon_small = user32.LoadImageW(0, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+    hicon_big = user32.LoadImageW(0, icon_path, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+    _WINDOW_ICON_CACHE["path"] = icon_path
+    _WINDOW_ICON_CACHE["small"] = hicon_small
+    _WINDOW_ICON_CACHE["big"] = hicon_big
+    return hicon_small, hicon_big
+
+
 def apply_win11_aesthetics(window, theme_mode=None, settings=None, window_tag="", is_dark=None):
     try:
         hwnd = int(window.winId())
@@ -5108,18 +5156,11 @@ def apply_win11_aesthetics(window, theme_mode=None, settings=None, window_tag=""
         icon_path = _resolve_logo_ico_path()
         if icon_path and os.path.exists(icon_path):
             user32 = ctypes.windll.user32
-            IMAGE_ICON = 1
-            LR_LOADFROMFILE = 0x00000010
             WM_SETICON = 0x0080
             ICON_SMALL = 0
             ICON_BIG = 1
 
-            hicon_small = user32.LoadImageW(
-                0, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE
-            )
-            hicon_big = user32.LoadImageW(
-                0, icon_path, IMAGE_ICON, 32, 32, LR_LOADFROMFILE
-            )
+            hicon_small, hicon_big = _load_window_icons(icon_path)
             if hicon_small:
                 user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
             if hicon_big:
