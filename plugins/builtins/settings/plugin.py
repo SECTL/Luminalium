@@ -4,8 +4,7 @@ import sys
 import gc
 import subprocess
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer, QCoreApplication
 
 from plugins.interface import AssistantPlugin
 from plugins.webview_window_utils import bring_window_to_front
@@ -60,6 +59,7 @@ class SettingsPlugin(AssistantPlugin):
         self._context = None
         self._hidden = False
         self._close_blocked = False
+        self._terminating = False
 
     def get_name(self):
         return ""
@@ -209,6 +209,11 @@ class SettingsPlugin(AssistantPlugin):
     def _hide_window(self):
         if self._window is None:
             return
+        if self._terminating or QCoreApplication.closingDown():
+            # Never hide (nor spin the event loop) while the app is shutting
+            # down: processEvents() inside aboutToQuit re-enters a half torn
+            # down Qt/Chromium event loop and crashes with an access violation.
+            return
         self._close_blocked = True
         try:
             self._window.hide()
@@ -216,7 +221,6 @@ class SettingsPlugin(AssistantPlugin):
             pass
         self._hidden = True
         self._release_webengine_resources()
-        QApplication.processEvents()
 
     def _restore_window(self):
         if self._window is None or not self._hidden:
@@ -319,6 +323,11 @@ class SettingsPlugin(AssistantPlugin):
         original_close_event = window.closeEvent
 
         def patched_close_event(event):
+            if self._terminating:
+                # terminate() is a real close, not a hide-on-close.
+                self._close_blocked = False
+                original_close_event(event)
+                return
             if self._should_hide_on_close():
                 self._intercept_close(event)
             else:
@@ -366,6 +375,7 @@ class SettingsPlugin(AssistantPlugin):
             pass
 
     def terminate(self):
+        self._terminating = True
         self._close_blocked = False
         self._hidden = False
         if self.process is not None and self.process.poll() is None:

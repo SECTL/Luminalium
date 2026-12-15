@@ -4258,6 +4258,17 @@ if __name__ == "__main__":
 		)
 		os.makedirs(crash_log_dir, exist_ok=True)
 		fh_path = os.path.join(crash_log_dir, "faulthandler.log")
+		# The log is appended on every fatal exception.  One access violation
+		# per shutdown piled it up to 174 MB, so rotate it before enabling
+		# faulthandler again.
+		try:
+			if os.path.exists(fh_path) and os.path.getsize(fh_path) > 16 * 1024 * 1024:
+				try:
+					os.replace(fh_path, fh_path + ".old")
+				except OSError:
+					os.remove(fh_path)
+		except Exception:
+			pass
 		faulthandler.enable(file=open(fh_path, "a", encoding="utf-8"), all_threads=True)
 		print(f"[Main] faulthandler enabled -> {fh_path}", flush=True)
 	except Exception as e:

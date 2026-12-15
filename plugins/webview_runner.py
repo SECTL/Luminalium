@@ -4271,7 +4271,7 @@ class MainWindow(QWebEngineView):
 
         if self._frameless:
             try:
-                self.setAutoFillBackground(True)
+                self.setAutoFillBackground(False)
                 palette = self.palette()
                 is_dark = self._effective_is_dark()
                 bg_color = QColor(24, 24, 24) if is_dark else QColor(255, 255, 255)
@@ -4281,7 +4281,7 @@ class MainWindow(QWebEngineView):
                 pass
             _safe_set_widget_attr(self, getattr(Qt, "WA_OpaquePaintEvent", None), True)
             _safe_set_widget_attr(self, Qt.WA_TranslucentBackground, False)
-            _safe_set_widget_attr(self, getattr(Qt, "WA_NoSystemBackground", None), False)
+            _safe_set_widget_attr(self, getattr(Qt, "WA_NoSystemBackground", None), True)
             is_dark = self._effective_is_dark()
             if is_dark:
                 self.page().setBackgroundColor(QColor(24, 24, 24))
@@ -4295,7 +4295,7 @@ class MainWindow(QWebEngineView):
             settings = getattr(api, "settings", {}) or {}
 
         try:
-            self.setAutoFillBackground(True)
+            self.setAutoFillBackground(False)
             palette = self.palette()
             is_dark = self._effective_is_dark()
             bg_color = QColor(24, 24, 24) if is_dark else QColor(255, 255, 255)
@@ -4305,7 +4305,7 @@ class MainWindow(QWebEngineView):
             pass
         _safe_set_widget_attr(self, getattr(Qt, "WA_OpaquePaintEvent", None), True)
         _safe_set_widget_attr(self, Qt.WA_TranslucentBackground, False)
-        _safe_set_widget_attr(self, getattr(Qt, "WA_NoSystemBackground", None), False)
+        _safe_set_widget_attr(self, getattr(Qt, "WA_NoSystemBackground", None), True)
         is_dark = self._effective_is_dark()
         if is_dark:
             self.page().setBackgroundColor(QColor(24, 24, 24))
@@ -4977,7 +4977,7 @@ body {
                 is_dark=is_dark,
             )
             self._backdrop_signature = signature
-        self.update()
+            self.update()
 
     def update_theme_mode(self, theme_mode):
         self._theme_mode = theme_mode

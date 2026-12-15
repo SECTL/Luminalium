@@ -683,7 +683,7 @@
       font-size: 13px;
       cursor: pointer;
       color: var(--text-secondary);
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
     }
 
     .theme-option.active {
@@ -713,7 +713,7 @@
       aspect-ratio: 16/10;
       border-radius: 8px;
       border: 1px solid var(--border-color);
-      transition: all 0.2s;
+      transition: transform 0.12s, box-shadow 0.12s;
       position: relative;
       display: flex;
       box-shadow: var(--shadow-main);
@@ -954,7 +954,7 @@
       aspect-ratio: 16/10;
       border-radius: 10px;
       border: 1px solid var(--border-color);
-      transition: all 0.2s;
+      transition: transform 0.12s, box-shadow 0.12s;
       position: relative;
       display: flex;
       box-shadow: var(--shadow-main);
@@ -1274,7 +1274,7 @@
       color: var(--text-secondary);
       border-radius: 10px;
       cursor: pointer;
-      transition: all 0.2s cubic-bezier(0.25, 1, 0.5, 1);
+      transition: color 0.12s, background-color 0.12s;
       display: flex;
       align-items: center;
       gap: 12px;
@@ -1598,7 +1598,6 @@
       justify-content: space-between;
       min-height: 60px;
       border-bottom: none;
-      transition: background 0.15s;
     }
 
     .settings-item:last-child {
@@ -1627,7 +1626,13 @@
     }
 
     .settings-item:hover {
-      background: var(--item-hover);
+      background-color: var(--item-hover);
+    }
+
+    /* While the wheel scrolls, the rows slide under a still cursor and the
+       :hover highlight would flash from row to row. */
+    .is-scrolling .settings-item:hover {
+      background-color: transparent;
     }
 
     .version-card {
@@ -3201,7 +3206,7 @@
       border-radius: 12px;
       padding: 12px;
       border: 2px solid transparent;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       background: var(--bg-app);
     }
 
@@ -3262,7 +3267,7 @@
       align-items: center;
       gap: 14px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s;
       border-bottom: none;
     }
 
@@ -3601,7 +3606,7 @@
       background-size: 18px;
       cursor: pointer;
       min-width: 140px;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
     }
 
     .styled-select:hover {
@@ -3658,7 +3663,7 @@
       font-family: inherit;
       font-size: 13px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s;
       min-height: 36px;
     }
 
@@ -3744,7 +3749,7 @@
       font-family: inherit;
       font-size: 13px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       min-height: 32px;
     }
 
@@ -3950,7 +3955,7 @@
       border-radius: 8px;
       font-size: 13px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       color: var(--text-secondary);
       position: relative;
       z-index: 1;
@@ -4115,7 +4120,7 @@
       box-shadow: var(--shadow-main);
       overflow: hidden;
       cursor: pointer;
-      transition: all 0.2s cubic-bezier(0.25, 1, 0.5, 1);
+      transition: transform 0.12s, box-shadow 0.12s;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -5053,7 +5058,7 @@
       font-family: inherit;
       font-size: 13px;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       min-height: 32px;
     }
 
@@ -5189,7 +5194,7 @@
     .pos-area {
       position: absolute;
       background: rgba(50, 117, 245, 0.05);
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
       cursor: pointer;
       z-index: 1;
     }
@@ -5298,7 +5303,7 @@
       font-size: 13px;
       cursor: pointer;
       border: 1px solid var(--divider);
-      transition: all 0.2s;
+      transition: background-color 0.12s, border-color 0.12s;
     }
 
     .pos-label:hover {
@@ -5327,7 +5332,6 @@
       flex-shrink: 0;
       margin-bottom: -60px;
       opacity: 0;
-      transition: opacity 0.2s ease;
     }
 
     .content-blur-overlay.visible {
@@ -5498,7 +5502,7 @@
       background: var(--bg-surface);
       border-radius: 12px;
       border: 1px solid var(--divider);
-      transition: all 0.2s;
+      transition: border-color 0.12s, box-shadow 0.12s;
       box-shadow: var(--shadow-main);
     }
 
@@ -17555,20 +17559,35 @@
       });
     }
 
-    // Scroll blur effect
+    // Scroll fade + hover suppression
     const content = document.getElementById('content');
     const blurOverlay = document.querySelector('.content-blur-overlay');
 
     if (content && blurOverlay) {
       let blurScrollScheduled = false;
+      let blurOverlayVisible = false;
+      let scrollIdleTimer = 0;
       content.addEventListener('scroll', () => {
+        // While the wheel is moving the rows slide under a still cursor and
+        // the :hover highlight would flash from row to row.  Suppress it
+        // until the scroll settles.
+        content.classList.add('is-scrolling');
+        clearTimeout(scrollIdleTimer);
+        scrollIdleTimer = setTimeout(() => {
+          content.classList.remove('is-scrolling');
+        }, 150);
+
         if (blurScrollScheduled) return;
         blurScrollScheduled = true;
         requestAnimationFrame(() => {
           blurScrollScheduled = false;
-          if (content.scrollTop > 20) {
+          // Hysteresis: show above 20px, hide only below 8px, so the band
+          // cannot flap when the scroll position hovers around the threshold.
+          if (!blurOverlayVisible && content.scrollTop > 20) {
+            blurOverlayVisible = true;
             blurOverlay.classList.add('visible');
-          } else {
+          } else if (blurOverlayVisible && content.scrollTop < 8) {
+            blurOverlayVisible = false;
             blurOverlay.classList.remove('visible');
           }
         });
