@@ -10,7 +10,7 @@ import subprocess
 from typing import Optional
 from multiprocessing.connection import Client
 from PySide6.QtWebChannel import QWebChannel
-from PySide6.QtCore import QObject, Slot, Signal, Qt, QUrl, QTimer, QRect, QPoint, QEvent, QCoreApplication, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import QObject, Slot, Signal, Qt, QUrl, QTimer, QRect, QPoint, QEvent, QCoreApplication, QPropertyAnimation
 from PySide6.QtGui import QColor, QRegion, QGuiApplication, QDesktopServices
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel
 from ppt_assistant.core.config import cfg, ROOT_DIR
@@ -1064,8 +1064,11 @@ class OverlayWindow(QWebEngineView):
         self._topmost_applied_once = False
         self._config_debounce_timer = QTimer(self)
         self._config_debounce_timer.setSingleShot(True)
-        self._config_debounce_timer.setInterval(50)
+        # 50ms allowed up to 20 full config pushes per second while a slider was
+        # dragged, and every push re-rendered the toolbar.
+        self._config_debounce_timer.setInterval(120)
         self._config_debounce_timer.timeout.connect(self._do_update_config)
+        self._config_dirty = False
 
         if self._wayland_compatible_mode:
             self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
@@ -1781,6 +1784,26 @@ class OverlayWindow(QWebEngineView):
         self._run_javascript(script)
 
     def update_mask(self, rects_data):
+        # Applying a window mask repaints the whole overlay window, so an
+        # unchanged mask must not be applied again.
+        mask_key = None
+        try:
+            mask_key = tuple(
+                (
+                    math.floor(r["x"]),
+                    math.floor(r["y"]),
+                    math.ceil(r["x"] + r["width"]),
+                    math.ceil(r["y"] + r["height"]),
+                )
+                for r in rects_data
+            )
+        except Exception:
+            mask_key = None
+        if mask_key is not None and mask_key == getattr(self, "_last_mask_key", None):
+            return
+        if mask_key is not None:
+            self._last_mask_key = mask_key
+
         region = QRegion()
 
         # Always include page selector area if it's visible (detected by rect)
@@ -1829,7 +1852,8 @@ class OverlayWindow(QWebEngineView):
             # Clear mask → full window visible, events pass through to PPT
             try:
                 self.clearMask()
-                self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                if self._mask_ready:
+                    self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             except Exception:
                 pass
             self._mask_ready = False
@@ -1961,6 +1985,14 @@ class OverlayWindow(QWebEngineView):
         self._run_javascript(js)
 
     def update_config(self):
+        try:
+            if not self.isVisible():
+                # The overlay is off screen: remember the change and push it
+                # when the window is shown again.
+                self._config_dirty = True
+                return
+        except RuntimeError:
+            return
         self._config_debounce_timer.start()
 
     def _do_update_config(self):
@@ -2184,11 +2216,13 @@ class OverlayWindow(QWebEngineView):
             except Exception:
                 pass
             if sys.platform == "win32":
-                # On Windows a hide→show cycle forces DWM to recompose the layered
-                # window surface, which is the only reliable way to clear the black
-                # alpha artefact after a peer/child window has been dismissed.
-                was_visible = self.isVisible()
-                if was_visible:
+                # Re-asserting the layered window attributes is enough to clear
+                # the black alpha artefact after a peer/child window has been
+                # dismissed. The old hide->show cycle also worked, but it
+                # flashed the whole overlay, so it is only used as a fallback.
+                if not self.isVisible():
+                    self.show()
+                elif getattr(self, "_force_recreate_on_transparency_restore", False):
                     self.hide()
                     from ppt_assistant.core.platform_integration import remove_window_border
                     win_id = self.winId()
@@ -2196,7 +2230,18 @@ class OverlayWindow(QWebEngineView):
                         remove_window_border(win_id)
                     self.show()
                 else:
-                    self.show()
+                    try:
+                        from ppt_assistant.core.platform_integration import remove_window_border
+                        win_id = self.winId()
+                        if win_id:
+                            remove_window_border(win_id)
+                    except Exception:
+                        pass
+                    try:
+                        self.setWindowOpacity(self.windowOpacity())
+                    except Exception:
+                        pass
+                    self.update()
             else:
                 if not self.isVisible():
                     self.show()
@@ -2611,23 +2656,30 @@ class OverlayWindow(QWebEngineView):
         cfg.selfEraserWidthPresetIndex.valueChanged.connect(lambda *_: self.update_config())
 
     def show(self):
-        """覆层窗口显示 —— 带淡入动画，拒绝生硬弹出"""
+        """覆层窗口显示
+
+        The window used to fade in through a windowOpacity animation. On a
+        translucent, masked and always-on-top window every frame of that
+        animation forces a full recomposition of the surface, which showed up
+        as a flash. The toolbar keeps its own CSS transitions, so the window
+        itself is simply shown.
+        """
         if self.isVisible():
             return
-        if hasattr(self, "_fade_anim") and self._fade_anim is not None:
-            self._fade_anim.stop()
+        if getattr(self, "_fade_anim", None) is not None:
+            try:
+                self._fade_anim.stop()
+            except Exception:
+                pass
             self._fade_anim = None
-        self.setWindowOpacity(0.0)
+        try:
+            self.setWindowOpacity(1.0)
+        except Exception:
+            pass
         super().show()
-        self._fade_anim = QPropertyAnimation(self, b"windowOpacity")
-        self._fade_anim.setDuration(200)
-        self._fade_anim.setStartValue(0.0)
-        self._fade_anim.setEndValue(1.0)
-        self._fade_anim.setEasingCurve(QEasingCurve.OutCubic)
-        self._fade_anim.start()
 
     def hide(self):
-        """覆层窗口隐藏 —— 带淡出动画"""
+        """覆层窗口隐藏"""
         if not self.isVisible():
             return
         # Hide stroke bg window immediately so strokes don't outlive the toolbar fade-out
@@ -2635,16 +2687,17 @@ class OverlayWindow(QWebEngineView):
             self._stroke_bg_window.hide()
         except Exception:
             pass
-        if hasattr(self, "_fade_anim") and self._fade_anim is not None:
-            self._fade_anim.stop()
+        if getattr(self, "_fade_anim", None) is not None:
+            try:
+                self._fade_anim.stop()
+            except Exception:
+                pass
             self._fade_anim = None
-        self._fade_anim = QPropertyAnimation(self, b"windowOpacity")
-        self._fade_anim.setDuration(150)
-        self._fade_anim.setStartValue(self.windowOpacity())
-        self._fade_anim.setEndValue(0.0)
-        self._fade_anim.setEasingCurve(QEasingCurve.InCubic)
-        self._fade_anim.finished.connect(lambda: super(OverlayWindow, self).hide())
-        self._fade_anim.start()
+        try:
+            self.setWindowOpacity(1.0)
+        except Exception:
+            pass
+        super().hide()
 
     def showEvent(self, event):
         self._ensure_runtime_initialized()
@@ -2655,6 +2708,9 @@ class OverlayWindow(QWebEngineView):
         else:
             self.page().setBackgroundColor(Qt.transparent)
         self.update_theme()
+        if getattr(self, "_config_dirty", False):
+            self._config_dirty = False
+            self.update_config()
         self._start_memory_timer()
         self._refresh_status_services()
         self._consume_overlay_guide_flag()
